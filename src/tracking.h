@@ -1,0 +1,93 @@
+#pragma once
+// Tracking-Thread: Kamera -> Gesichtspunkte -> Kopfpose -> Glättung -> Zentrieren
+// -> Kurven -> Ausgabe an DCS. Die Oberfläche holt sich Schnappschüsse davon.
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "camera.h"
+#include "dcs_output.h"
+#include "face_tracker.h"
+#include "pose.h"
+#include "settings.h"
+
+struct TrackStats {
+    double fps = 0, cpuCore = 0, cpuTotal = 0;
+    double lmMs = 0;
+    int detRuns = 0;
+    double foundPct = 0;
+    double gameReadsPerSec = 0;
+    long gameId = 0;
+};
+
+struct LiveState {
+    std::vector<uint8_t> gray;  // nur wenn angefordert
+    uint32_t w = 0, h = 0;
+    FaceResult face;
+    HeadPose raw;       // relativ zur Kamera
+    HeadPose centered;  // geglättet + zentriert = Eingang der Kurven
+    float output[kNumAxes] = {};  // nach Kurven (Grad/cm), so geht es an DCS (vor Vorzeichen)
+    bool axesOk = false;
+    float axes[4][2] = {};
+    bool paused = false;
+    bool zeroHeld = false;
+    TrackStats stats;
+    std::string cameraInfo;
+    std::string error;
+};
+
+class TrackingEngine {
+public:
+    ~TrackingEngine() { Stop(); }
+
+    bool Start(const Settings& s, std::string& error);
+    void Stop();
+    bool Running() const { return thread_.joinable(); }
+
+    void UpdateSettings(const Settings& s);
+    void RequestCenter() { centerRequest_ = true; }
+    void TogglePause() { paused_ = !paused_; }
+    void SetZeroHeld(bool held) { zeroHeld_ = held; }
+
+    LiveState Snapshot(bool withImage);
+    // Alle Modi der Kamera (nach Start), z. B. für die Auswahl von Auflösung und fps
+    std::vector<CameraMode> Modes() {
+        std::lock_guard<std::mutex> lock(modesMutex_);
+        return modes_;
+    }
+    uint32_t CameraWidth() const { return cam_.Width(); }
+    double CameraFps() const { return cam_.Fps(); }
+
+private:
+    void Loop();
+    void OutputLoop();  // 250 Hz: gleitet weich zwischen den 30-Hz-Kamerawerten
+
+    Camera cam_;
+    FaceTracker tracker_;
+    DcsOutput dcs_;
+    std::thread thread_;
+    std::thread outThread_;
+
+    // Ziel für die Ausgabe (vom Kamera-Thread gesetzt)
+    std::mutex targetMutex_;
+    float target_[kNumAxes] = {};
+    uint64_t targetSeq_ = 0;
+    std::atomic<bool> run_{false};
+    std::atomic<bool> centerRequest_{false};
+    std::atomic<bool> paused_{false};
+    std::atomic<bool> zeroHeld_{false};
+
+    std::mutex settingsMutex_;
+    Settings settings_;
+    std::atomic<int> settingsVersion_{0};
+
+    std::mutex modesMutex_;
+    std::vector<CameraMode> modes_;
+
+    std::mutex stateMutex_;
+    LiveState state_;
+};

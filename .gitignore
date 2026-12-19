@@ -1,0 +1,12 @@
+﻿# Build-Ergebnisse und fertige Programme
+build/
+bin/
+*.exe
+*.dll
+*.lib
+*.pdb
+# ONNX Runtime wird separat heruntergeladen (siehe README)
+third_party/
+# Persönliche Einstellungen
+settings.ini
+.vscode/

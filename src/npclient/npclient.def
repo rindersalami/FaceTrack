@@ -1,0 +1,16 @@
+LIBRARY NPClient64
+EXPORTS
+    NP_GetSignature
+    NP_QueryVersion
+    NP_ReCenter
+    NP_RegisterWindowHandle
+    NP_UnregisterWindowHandle
+    NP_RegisterProgramProfileID
+    NP_RequestData
+    NP_GetData
+    NP_GetParameter
+    NP_SetParameter
+    NP_StartCursor
+    NP_StopCursor
+    NP_StartDataTransmission
+    NP_StopDataTransmission

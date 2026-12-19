@@ -1,0 +1,353 @@
+#include "tracking.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include <windows.h>
+
+#include <cstdio>
+#include <cstring>
+
+#include "head_filter.h"
+
+namespace {
+
+double NowSec() {
+    static LARGE_INTEGER freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return static_cast<double>(c.QuadPart) / static_cast<double>(freq.QuadPart);
+}
+
+uint64_t ProcessCpu100ns() {
+    FILETIME c, e, k, u;
+    GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+    auto toU64 = [](FILETIME f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    return toU64(k) + toU64(u);
+}
+
+std::wstring ExeDir() {
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring p(path);
+    return p.substr(0, p.find_last_of(L"\\/"));
+}
+
+std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// Grundrichtung unserer Kamera-Achsen -> TrackIR (per "Umkehren" je Achse änderbar)
+constexpr float kBaseSign[kNumAxes] = {-1, -1, 1, -1, -1, 1};
+
+}  // namespace
+
+bool TrackingEngine::Start(const Settings& s, std::string& error) {
+    Stop();
+    {
+        std::lock_guard<std::mutex> lock(settingsMutex_);
+        settings_ = s;
+    }
+    if (!tracker_.Init(ExeDir() + L"\\models", s.model, 1, error)) {
+        error = "Models: " + error;
+        return false;
+    }
+    const uint32_t cw = s.camWidth > 0 ? static_cast<uint32_t>(s.camWidth) : 640;
+    const uint32_t ch = s.camHeight > 0 ? static_cast<uint32_t>(s.camHeight) : 480;
+    if (!cam_.Open(s.device, cw, ch, s.camFps > 0 ? s.camFps : 30)) {
+        error = cam_.Error();
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(modesMutex_);
+        modes_ = cam_.modes;
+    }
+    if (!dcs_.Open(error)) {
+        cam_.Close();
+        return false;
+    }
+    const auto devices = Camera::ListDevices();
+    char info[256];
+    std::snprintf(info, sizeof(info), "%s  %ux%u @ %.0f fps  |  Model %d",
+                  s.device < static_cast<int>(devices.size()) ? ToUtf8(devices[s.device]).c_str() : "?", cam_.Width(),
+                  cam_.Height(), cam_.Fps(), s.model);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        state_ = LiveState{};
+        state_.cameraInfo = info;
+    }
+    {
+        std::lock_guard<std::mutex> lock(targetMutex_);
+        std::memset(target_, 0, sizeof(target_));
+        targetSeq_ = 0;
+    }
+    run_ = true;
+    thread_ = std::thread(&TrackingEngine::Loop, this);
+    outThread_ = std::thread(&TrackingEngine::OutputLoop, this);
+    return true;
+}
+
+void TrackingEngine::OutputLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    // Hochauflösender Timer (Windows 10 1803+), sonst normaler Timer mit 1 ms Auflösung
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    bool lowRes = false;
+    if (!timer) {
+        timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        timeBeginPeriod(1);
+        lowRes = true;
+    }
+    constexpr double kTick = 0.004;  // 250 Hz
+
+    float cur[kNumAxes] = {}, from[kNumAxes] = {}, to[kNumAxes] = {};
+    uint64_t seenSeq = 0;
+    double rampStart = NowSec(), rampDur = 1.0 / 30.0, lastTarget = 0, interval = 1.0 / 30.0;
+
+    while (run_) {
+        const double now = NowSec();
+        {
+            std::lock_guard<std::mutex> lock(targetMutex_);
+            if (targetSeq_ != seenSeq) {
+                seenSeq = targetSeq_;
+                if (lastTarget > 0) {
+                    const double gap = now - lastTarget;
+                    if (gap > 0.005 && gap < 0.2) interval += (gap - interval) * 0.2;
+                }
+                lastTarget = now;
+                std::memcpy(from, cur, sizeof(cur));
+                std::memcpy(to, target_, sizeof(to));
+                rampStart = now;
+                // genau bis zum nächsten erwarteten Kamerabild gleiten
+                rampDur = interval < 0.015 ? 0.015 : (interval > 0.08 ? 0.08 : interval);
+            }
+        }
+        double f = (now - rampStart) / rampDur;
+        if (f > 1.0) f = 1.0;
+        for (int a = 0; a < kNumAxes; ++a) cur[a] = from[a] + (to[a] - from[a]) * static_cast<float>(f);
+
+        HeadPose send;
+        send.valid = true;
+        send.yaw = cur[0];
+        send.pitch = cur[1];
+        send.roll = cur[2];
+        send.x = cur[3];
+        send.y = cur[4];
+        send.z = cur[5];
+        dcs_.Write(send, AxisSigns{1, 1, 1, 1, 1, 1});
+
+        if (timer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -static_cast<LONGLONG>(kTick * 1e7);
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            WaitForSingleObject(timer, 50);
+        } else {
+            Sleep(4);
+        }
+    }
+    if (timer) CloseHandle(timer);
+    if (lowRes) timeEndPeriod(1);
+}
+
+void TrackingEngine::Stop() {
+    run_ = false;
+    if (thread_.joinable()) thread_.join();
+    if (outThread_.joinable()) outThread_.join();
+    cam_.Close();
+    dcs_.Close();
+}
+
+void TrackingEngine::UpdateSettings(const Settings& s) {
+    std::lock_guard<std::mutex> lock(settingsMutex_);
+    settings_ = s;
+    ++settingsVersion_;
+}
+
+LiveState TrackingEngine::Snapshot(bool withImage) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    LiveState s;
+    if (withImage) {
+        s = state_;
+    } else {
+        std::vector<uint8_t> keep;
+        keep.swap(state_.gray);
+        s = state_;
+        state_.gray.swap(keep);
+    }
+    s.paused = paused_;
+    s.zeroHeld = zeroHeld_;
+    return s;
+}
+
+void TrackingEngine::Loop() {
+    // Höhere Priorität, damit DCS unter Volllast das Tracking nicht ausbremst.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const double ncpu = static_cast<double>(si.dwNumberOfProcessors);
+
+    PoseEstimator estimator;
+    Settings cfg;
+    int cfgVersion = -1;
+    HeadFilter filter;
+
+    Frame frame;
+    int64_t ts = 0, lastTs = 0;
+    int validStreak = 0;
+    int frames = 0, found = 0, detRuns = 0, lmRuns = 0;
+    double lmSum = 0;
+    double t0 = NowSec();
+    uint64_t cpu0 = ProcessCpu100ns();
+    long lastReads = dcs_.GameReads();
+    float lastOut[kNumAxes] = {};
+    float outVel[kNumAxes] = {};  // Änderung pro Bild, für die Vorhersage
+    float lastSent[kNumAxes] = {};
+    int lostFrames = 0;
+    // Zeiten statt Bildzahlen, damit 30 und 60 fps gleich wirken
+    const double camFps = cam_.Fps() > 1 ? cam_.Fps() : 30.0;
+    const int kMaxLostFrames = (std::max)(6, static_cast<int>(std::lround(0.4 * camFps)));  // ~0,4 s
+    const int kCenterAfter = (std::max)(10, static_cast<int>(std::lround(0.66 * camFps)));
+    const float kVelDecay = static_cast<float>(std::pow(0.6, 30.0 / camFps));
+
+    while (run_) {
+        if (settingsVersion_ != cfgVersion) {
+            std::lock_guard<std::mutex> lock(settingsMutex_);
+            cfg = settings_;
+            cfgVersion = settingsVersion_;
+            estimator.SetCamera(static_cast<int>(cam_.Width()), static_cast<int>(cam_.Height()), cfg.fov);
+            filter.SetParams(SmoothToMinCutoff(cfg.smoothRot, true), FilterBeta(true),
+                             SmoothToMinCutoff(cfg.smoothPos, false), FilterBeta(false),
+                             SteadyToDeadzone(cfg.steady, true), SteadyToDeadzone(cfg.steady, false));
+        }
+
+        if (!cam_.ReadFrame(frame, ts)) {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            state_.error = cam_.Error();
+            break;
+        }
+        const FaceResult r = tracker_.Process(frame);
+
+        HeadPose raw, centered;
+        const double dtRaw = lastTs ? (ts - lastTs) / 1e7 : 1.0 / 30.0;
+        lastTs = ts;
+        const double dt = dtRaw > 0 && dtRaw < 1.0 ? dtRaw : 1.0 / 30.0;
+        if (dcs_.TakeRecenterRequest()) centerRequest_ = true;  // Zentrieren-Taste in DCS
+        if (r.found && estimator.Estimate(r.lm, raw)) {
+            // Nach kurzem Aussetzer läuft der Filter einfach weiter: kein Sprung
+            const HeadPose smooth = filter.Smooth(raw, dt * (lostFrames + 1));
+            lostFrames = 0;
+            ++validStreak;
+            if (!filter.HasCenter() && validStreak >= kCenterAfter) filter.SetCenter(smooth);
+            if (centerRequest_.exchange(false)) filter.SetCenter(smooth);
+            centered = filter.Centered(smooth);
+        } else {
+            ++lostFrames;
+            if (!r.found && lostFrames > kMaxLostFrames) {
+                // Gesicht länger weg: alles neu aufbauen
+                estimator.Reset();
+                filter.Reset();
+                validStreak = 0;
+            }
+        }
+
+        // Kurven: Eingang -> Ausgang.
+        float out[kNumAxes];
+        std::memcpy(out, lastOut, sizeof(out));
+        if (centered.valid) {
+            const float in[kNumAxes] = {centered.yaw, centered.pitch, centered.roll,
+                                        centered.x, centered.y, centered.z};
+            for (int a = 0; a < kNumAxes; ++a) {
+                const AxisSettings& ax = cfg.axis[a];
+                out[a] = ax.enabled ? ax.curve.Map(in[a]) : 0.0f;
+                outVel[a] = 0.5f * outVel[a] + 0.5f * (out[a] - lastOut[a]);
+            }
+            std::memcpy(lastOut, out, sizeof(out));
+        } else if (lostFrames <= kMaxLostFrames) {
+            // Kurz kein brauchbares Bild (z. B. Kopf weit gedreht): Bewegung vorhersagen und
+            // langsam auslaufen lassen, statt hart stehenzubleiben.
+            for (int a = 0; a < kNumAxes; ++a) {
+                outVel[a] *= kVelDecay;
+                out[a] = lastOut[a] + outVel[a];
+            }
+            std::memcpy(lastOut, out, sizeof(out));
+        } else {
+            for (float& v : outVel) v = 0;
+        }
+        // An/Aus (wie opentrack "Toggle"): Blick bleibt an der letzten Stelle stehen.
+        // Geradeaus halten: solange gedrückt, Blick nach vorn.
+        float send[kNumAxes];
+        for (int a = 0; a < kNumAxes; ++a) {
+            const float sign = kBaseSign[a] * (cfg.axis[a].invert ? -1.0f : 1.0f);
+            float v = out[a] * sign;
+            if (paused_) v = lastSent[a];
+            if (zeroHeld_) v = 0.0f;
+            send[a] = v;
+            if (!paused_ && !zeroHeld_) lastSent[a] = v;
+        }
+        {
+            std::lock_guard<std::mutex> lock(targetMutex_);
+            std::memcpy(target_, send, sizeof(send));
+            ++targetSeq_;
+        }
+
+        float axes[4][2] = {};
+        bool axesOk = raw.valid;
+        if (axesOk) {
+            const double pts[4][3] = {{0, 0, 0}, {0.3, 0, 0}, {0, 0.3, 0}, {0, 0, 0.3}};
+            for (int i = 0; i < 4 && axesOk; ++i) axesOk = estimator.Project(pts[i], axes[i][0], axes[i][1]);
+        }
+
+        ++frames;
+        if (r.found) ++found;
+        if (r.detectorRan) ++detRuns;
+        if (r.landmarkMs > 0) {
+            ++lmRuns;
+            lmSum += r.landmarkMs;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            state_.gray.swap(frame.y);
+            state_.w = frame.width;
+            state_.h = frame.height;
+            state_.face = r;
+            state_.raw = raw;
+            state_.centered = centered;
+            std::memcpy(state_.output, out, sizeof(out));
+            state_.axesOk = axesOk;
+            std::memcpy(state_.axes, axes, sizeof(axes));
+        }
+
+        const double t = NowSec();
+        if (t - t0 >= 1.0) {
+            const uint64_t cpu = ProcessCpu100ns();
+            const double span = t - t0;
+            TrackStats s;
+            s.fps = frames / span;
+            s.cpuCore = 100.0 * (static_cast<double>(cpu - cpu0) / 1e7) / span;
+            s.cpuTotal = s.cpuCore / ncpu;
+            s.lmMs = lmRuns ? lmSum / lmRuns : 0;
+            s.detRuns = detRuns;
+            s.foundPct = frames ? 100.0 * found / frames : 0;
+            const long reads = dcs_.GameReads();
+            s.gameReadsPerSec = (reads - lastReads) / span;
+            s.gameId = dcs_.GameId();
+            lastReads = reads;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                state_.stats = s;
+            }
+            frames = found = detRuns = lmRuns = 0;
+            lmSum = 0;
+            t0 = t;
+            cpu0 = cpu;
+        }
+    }
+}

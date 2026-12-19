@@ -1,0 +1,1738 @@
+// FaceTrack: lightweight webcam head tracker with its own TrackIR interface for DCS.
+//
+// Without arguments the window starts. On start FaceTrack registers itself as the
+// TrackIR interface if it is not yet. Closing the window keeps it running in the tray.
+// Console options:
+//   facetrack.exe --register      register NPClient64.dll in the registry
+//   facetrack.exe --unregister    unregister (restores the previous entry)
+//   facetrack.exe --test 10 [--model N]   measure for 10 seconds without a window
+//   facetrack.exe --import-dry FILE       show what an opentrack import would take over
+//   facetrack.exe --quit          exit a running FaceTrack
+//
+// Settings: settings.ini next to the .exe (hotkeys and window state, saved automatically),
+// profiles in Documents\FaceTrack\*.ini.
+
+#include <windows.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <dbt.h>
+#include <mfapi.h>
+#include <shellapi.h>
+#include <windowsx.h>
+
+#include <fcntl.h>
+#include <io.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwctype>
+#include <string>
+#include <vector>
+
+#include "curve_editor.h"
+#include "dcs_output.h"
+#include "joystick.h"
+#include "profiles.h"
+#include "settings.h"
+#include "tracking.h"
+#include "ui.h"
+
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+using ui::S;
+
+namespace {
+
+enum Id {
+    // Hauptfenster
+    IdPreview = 100,
+    IdHideCam,
+    IdCenter,
+    IdPause,
+    IdProfile,
+    IdOpenSettings,
+    // Einstellungen: Navigation
+    IdNavFirst = 150,  // 150..154
+    // Kamera & Modell
+    IdDevice = 170,
+    IdModel,
+    IdFov,
+    IdCamMode,
+    IdCalibDist,
+    IdCalibrate,
+    // Profile
+    IdProfileSave = 180,
+    IdProfileImport,
+    IdProfileFolder,
+    // Achsen
+    IdAxisFirst = 200,  // 200..205
+    IdCurve = 220,
+    IdEnabled,
+    IdInvert,
+    IdMaxIn,
+    IdMaxOut,
+    IdResetAxis,
+    IdLinear,
+    // Glättung
+    IdSmoothRot = 240,
+    IdSmoothPos,
+    IdSteady,
+    // Tasten
+    IdKeyCenter = 260,
+    IdKeyCenter2,
+    IdKeyToggle,
+    IdKeyToggle2,
+    IdJoyRescan,
+    // Tray-Menü
+    IdMenuOpen = 300,
+    IdMenuSettings,
+    IdMenuCenter,
+    IdMenuFreeze,
+    IdMenuExit,
+};
+
+enum Page { kPageAxes, kPageSmoothing, kPageHotkeys, kPageCamera, kPageProfiles, kNumPages };
+const wchar_t* kPageNames[kNumPages] = {L"Axes & curves", L"Smoothing", L"Hotkeys", L"Camera & model", L"Profiles"};
+
+constexpr UINT WM_APP_TRAY = WM_APP + 1;  // Nachrichten vom Tray-Symbol
+constexpr UINT WM_APP_SHOW = WM_APP + 2;  // zweiter Start: Fenster nach vorn holen
+constexpr UINT WM_APP_QUIT = WM_APP + 3;  // facetrack.exe --quit: laufendes FaceTrack beenden
+constexpr UINT_PTR kTimerRefresh = 1, kTimerSave = 2, kTimerEdit = 3, kTimerJoyScan = 4;
+constexpr int kMainW = 560, kMainH = 720;   // Hauptfenster (logische Pixel)
+constexpr int kSetW = 800, kSetH = 620;     // Einstellungen
+const wchar_t kWindowClass[] = L"FaceTrackMain";
+const wchar_t kSettingsClass[] = L"FaceTrackSettings";
+const wchar_t kMutexName[] = L"Local\\FaceTrack_SingleInstance";
+
+const float kRotIn[] = {10, 15, 20, 25, 30, 45, 60, 90, 180};
+const float kRotOut[] = {30, 45, 60, 90, 120, 180};
+const float kPosIn[] = {5, 10, 15, 20, 30, 50};
+const float kPosOut[] = {10, 15, 20, 30, 50, 75, 100};
+const float kFovs[] = {50, 55, 60, 65, 70, 75, 80, 90};
+constexpr float kDefaultFov = 65;
+
+// Landmark models (OpenSeeFace). CPU measured on an i5-11400F at 30 fps.
+struct ModelInfo {
+    int id;
+    const wchar_t* name;
+};
+const ModelInfo kModels[] = {
+    {0, L"Fast  · ~2 % CPU"},
+    {1, L"Balanced  · ~3 % CPU"},
+    {2, L"Accurate  · ~4.5 % CPU"},
+    {3, L"Very accurate  · ~5 % CPU"},
+};
+constexpr int kNumModels = sizeof(kModels) / sizeof(kModels[0]);
+
+// Karten im Hauptfenster
+struct Card {
+    RECT r;
+    const wchar_t* title;
+};
+const Card kCards[] = {
+    {{20, 72, 540, 532}, L"Camera"},
+    {{20, 548, 540, 644}, L"Status"},
+    {{20, 660, 540, 704}, nullptr},
+};
+const RECT kStatsRect = {20, 548, 540, 644};
+const RECT kHeaderRect = {0, 0, kMainW, 64};
+
+// Einstellungen: Bereiche
+const RECT kNavPanel = {16, 16, 196, 604};
+const RECT kContent = {212, 16, 784, 604};
+constexpr int kL = 232, kR = 768;  // Inhalt links/rechts
+
+struct App {
+    HINSTANCE inst = nullptr;
+    HWND wnd = nullptr, set = nullptr, preview = nullptr, curve = nullptr;
+    HICON iconBig = nullptr, iconSmall = nullptr;
+    UINT taskbarCreated = 0;
+    Settings s;
+    std::wstring ini;
+    TrackingEngine engine;
+    Joysticks joy;
+    LiveState live;
+    int axis = kYaw;
+    int page = kPageAxes;
+    int tick = 0;
+    bool loading = false;
+    int pendingEdit = 0;        // Auswahlliste, in die gerade getippt wird
+    HWND captureBox = nullptr;  // Tastenfeld, das gerade auf eine Eingabe wartet
+    bool mouseAtCapture[3] = {};
+    std::wstring profile;       // aktives Profil (Datei in Dokumente\\FaceTrack)
+    std::string startError;
+    bool registered = false;
+    std::wstring regInfo;
+    std::vector<std::pair<int, HWND>> pageCtls;  // Seite -> Element
+    std::vector<CameraMode> modeList;  // Einträge der Auswahl "Resolution & frame rate"
+    double zAvg = 0;                   // gemittelter Abstand zur Kamera (cm) für die Kalibrierung
+    int zCount = 0;
+};
+App g;
+
+RECT Scaled(const RECT& r) { return {S(r.left), S(r.top), S(r.right), S(r.bottom)}; }
+
+std::wstring ExeDir() {
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring p(path);
+    return p.substr(0, p.find_last_of(L"\\/"));
+}
+
+std::wstring Widen(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+bool SamePath(std::wstring a, std::wstring b) {
+    for (auto* s : {&a, &b}) {
+        for (auto& c : *s) c = (c == L'\\') ? L'/' : static_cast<wchar_t>(towlower(c));
+        if (!s->empty() && s->back() != L'/') s->push_back(L'/');
+    }
+    return a == b;
+}
+
+bool ModelInstalled(int id) {
+    const std::wstring p = ExeDir() + L"\\models\\lm_model" + std::to_wstring(id) + L"_opt.onnx";
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Element suchen: Hauptfenster oder Einstellungsfenster
+HWND Ctl(int id) {
+    if (HWND h = GetDlgItem(g.wnd, id)) return h;
+    return g.set ? GetDlgItem(g.set, id) : nullptr;
+}
+
+const Settings& Defaults() {
+    static const Settings d;
+    return d;
+}
+
+std::wstring Num(float v) {
+    wchar_t b[32];
+    if (std::fabs(v - std::round(v)) < 0.05f) swprintf_s(b, L"%.0f", v);
+    else swprintf_s(b, L"%.1f", v);
+    return b;
+}
+
+std::wstring JoyName(const GUID& gd) { return g.joy.Name(gd); }
+
+// ---------- DCS-Eintrag ----------
+
+// Prüft beim Start, ob FaceTrack als TrackIR-Schnittstelle eingetragen ist, und trägt es sonst ein.
+void EnsureRegistered() {
+    const std::wstring dir = ExeDir();
+    if (SamePath(ReadNpClientPath(), dir)) {
+        g.registered = true;
+        g.regInfo = L"Registered in DCS";
+        return;
+    }
+    std::wstring prev;
+    std::string err;
+    if (RegisterNpClient(dir, prev, err)) {
+        g.registered = SamePath(ReadNpClientPath(), dir);
+        g.regInfo = g.registered ? L"Registered – restart DCS" : L"Registration failed";
+    } else {
+        g.registered = false;
+        g.regInfo = L"Not registered: " + Widen(err);
+    }
+}
+
+// ---------- Tray-Symbol ----------
+
+void TrayAdd() {
+    NOTIFYICONDATAW n{sizeof(n)};
+    n.hWnd = g.wnd;
+    n.uID = 1;
+    n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    n.uCallbackMessage = WM_APP_TRAY;
+    n.hIcon = g.iconSmall;
+    wcscpy_s(n.szTip, L"FaceTrack – head tracking for DCS");
+    Shell_NotifyIconW(NIM_ADD, &n);
+    n.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &n);
+}
+
+void TrayRemove() {
+    NOTIFYICONDATAW n{sizeof(n)};
+    n.hWnd = g.wnd;
+    n.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &n);
+}
+
+void TrayBalloon(const wchar_t* title, const wchar_t* text) {
+    NOTIFYICONDATAW n{sizeof(n)};
+    n.hWnd = g.wnd;
+    n.uID = 1;
+    n.uFlags = NIF_INFO;
+    n.dwInfoFlags = NIIF_INFO;
+    wcscpy_s(n.szInfoTitle, title);
+    wcscpy_s(n.szInfo, text);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+void ShowMainWindow() {
+    ShowWindow(g.wnd, IsIconic(g.wnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g.wnd);
+}
+
+void ShowPage(int p);
+void ShowSettings(int page = -1) {
+    if (!g.set) return;
+    if (page >= 0) ShowPage(page);
+    if (!IsWindowVisible(g.set)) {
+        // rechts neben das Hauptfenster, sonst mittig darüber
+        RECT m, s;
+        GetWindowRect(g.wnd, &m);
+        GetWindowRect(g.set, &s);
+        const int w = s.right - s.left, h = s.bottom - s.top;
+        RECT work;
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        int x = m.right + S(8), y = m.top;
+        if (x + w > work.right) x = (std::max)(static_cast<int>(work.left), static_cast<int>(m.left + (m.right - m.left - w) / 2));
+        if (y + h > work.bottom) y = (std::max)(static_cast<int>(work.top), static_cast<int>(work.bottom - h));
+        SetWindowPos(g.set, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    ShowWindow(g.set, IsIconic(g.set) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g.set);
+}
+
+void TrayMenu(int x, int y) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, IdMenuOpen, L"Open FaceTrack");
+    AppendMenuW(m, MF_STRING, IdMenuSettings, L"Settings …");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IdMenuCenter, L"Center");
+    AppendMenuW(m, MF_STRING | (g.engine.Snapshot(false).paused ? MF_CHECKED : 0), IdMenuFreeze, L"Freeze");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IdMenuExit, L"Exit");
+    SetMenuDefaultItem(m, IdMenuOpen, FALSE);
+    SetForegroundWindow(g.wnd);  // sonst schließt sich das Menü nicht beim Klick daneben
+    const UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, 0, g.wnd, nullptr);
+    PostMessageW(g.wnd, WM_NULL, 0, 0);
+    DestroyMenu(m);
+    switch (cmd) {
+        case IdMenuOpen: ShowMainWindow(); break;
+        case IdMenuSettings: ShowSettings(); break;
+        case IdMenuCenter: g.engine.RequestCenter(); break;
+        case IdMenuFreeze: g.engine.TogglePause(); break;
+        case IdMenuExit: DestroyWindow(g.wnd); break;
+    }
+}
+
+// ---------- Einstellungen anwenden ----------
+
+void SettingsChanged() {
+    if (g.loading) return;
+    g.engine.UpdateSettings(g.s);
+    SetTimer(g.wnd, kTimerSave, 800, nullptr);  // gesammelt speichern
+}
+
+// ---------- Tasten ----------
+// Tasten werden selbst abgefragt (GetAsyncKeyState / DirectInput) statt über RegisterHotKey:
+// Spiele wie DCS lesen die Tastatur per Raw Input mit RIDEV_NOHOTKEYS, dann liefert
+// Windows keine Hotkeys mehr, solange das Spiel im Vordergrund ist.
+
+bool AsyncDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+UINT CurrentMods() {
+    UINT m = 0;
+    if (AsyncDown(VK_CONTROL)) m |= MOD_CONTROL;
+    if (AsyncDown(VK_SHIFT)) m |= MOD_SHIFT;
+    if (AsyncDown(VK_MENU)) m |= MOD_ALT;
+    return m;
+}
+
+bool KeyDown(const Hotkey& h) {
+    if (h.IsJoy()) return g.joy.Down(h.joy, h.button);
+    if (!h.vk || !AsyncDown(static_cast<int>(h.vk))) return false;
+    return CurrentMods() == h.mods;
+}
+
+const int kMouseVk[3] = {VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+
+void PollHotkeys() {
+    g.joy.Poll();
+    static bool wasCenter = false, wasToggle = false;
+    const bool capturing = g.captureBox != nullptr;
+    const bool c = !capturing && (KeyDown(g.s.keyCenter) || KeyDown(g.s.keyCenter2));
+    const bool t = !capturing && (KeyDown(g.s.keyToggle) || KeyDown(g.s.keyToggle2));
+    if (c && !wasCenter) g.engine.RequestCenter();  // nur beim Drücken, nicht beim Halten
+    if (t && !wasToggle) g.engine.TogglePause();
+    wasCenter = c;
+    wasToggle = t;
+
+    // Beim Belegen: Maustasten (mittlere, Seitentasten) und Joystick-Knöpfe übernehmen
+    if (capturing) {
+        for (int i = 0; i < 3; ++i) {
+            const bool down = AsyncDown(kMouseVk[i]);
+            if (down && !g.mouseAtCapture[i]) {
+                ui::KeyFinishCapture(g.captureBox, Hotkey(CurrentMods(), static_cast<UINT>(kMouseVk[i])));
+                return;
+            }
+            g.mouseAtCapture[i] = down;
+        }
+        Hotkey j;
+        if (g.joy.NewPress(j.joy, j.button)) ui::KeyFinishCapture(g.captureBox, j);
+    }
+}
+
+// ---------- Auswahllisten ----------
+
+void FillCombo(HWND c, const float* vals, int n, float current, const wchar_t* unit) {
+    SendMessageW(c, CB_RESETCONTENT, 0, 0);
+    int sel = -1;
+    for (int i = 0; i < n; ++i) {
+        const std::wstring t = Num(vals[i]) + unit;
+        SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.c_str()));
+        if (std::fabs(vals[i] - current) < 0.01f) sel = i;
+    }
+    if (sel >= 0) {
+        SendMessageW(c, CB_SETCURSEL, sel, 0);
+    } else {  // eigener Wert: nur im Eingabefeld zeigen
+        SendMessageW(c, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+        SetWindowTextW(c, (Num(current) + unit).c_str());
+    }
+}
+
+// Wert aus einer Auswahlliste: gewählter Eintrag oder eingetippter Text. 0 = ungültig.
+float ComboValue(HWND c, bool fromSelection) {
+    wchar_t b[64] = {};
+    const LRESULT i = SendMessageW(c, CB_GETCURSEL, 0, 0);
+    if (fromSelection && i >= 0) SendMessageW(c, CB_GETLBTEXT, i, reinterpret_cast<LPARAM>(b));
+    else GetWindowTextW(c, b, 64);
+    for (wchar_t& ch : b)
+        if (ch == L',') ch = L'.';
+    const float v = static_cast<float>(_wtof(b));
+    return std::isfinite(v) && v > 0 ? v : 0;
+}
+
+// Achsen-Knöpfe zeigen, welche Achse umgekehrt oder aus ist
+void UpdateAxisButtons() {
+    for (int i = 0; i < kNumAxes; ++i) {
+        std::wstring t = AxisName(i);
+        if (!g.s.axis[i].enabled) t += L"  off";
+        else if (g.s.axis[i].invert) t += L"  \u21C4";
+        ui::ButtonSetText(Ctl(IdAxisFirst + i), t);
+        ui::ButtonSetSelected(Ctl(IdAxisFirst + i), i == g.axis);
+    }
+}
+
+void FillAxisCombos() {
+    const AxisSettings& ax = g.s.axis[g.axis];
+    const bool rot = IsRotation(g.axis);
+    g.loading = true;
+    FillCombo(Ctl(IdMaxIn), rot ? kRotIn : kPosIn, rot ? 9 : 6, ax.maxIn, rot ? L"°" : L" cm");
+    FillCombo(Ctl(IdMaxOut), rot ? kRotOut : kPosOut, rot ? 6 : 7, ax.maxOut, rot ? L"°" : L" cm");
+    g.loading = false;
+}
+
+void ShowAxis(int a) {
+    g.axis = a;
+    g.loading = true;
+    UpdateAxisButtons();
+    AxisSettings& ax = g.s.axis[a];
+    ui::ToggleSet(Ctl(IdEnabled), ax.enabled);
+    ui::ToggleSet(Ctl(IdInvert), ax.invert);
+    g.loading = false;
+    FillAxisCombos();
+    CurveEditorSetAxis(g.curve, &ax, IsRotation(a));
+    if (g.set) InvalidateRect(g.set, nullptr, FALSE);  // Standardwerte unter den Listen
+}
+
+void FillFov() {
+    g.loading = true;
+    FillCombo(Ctl(IdFov), kFovs, 8, g.s.fov, L"°");
+    g.loading = false;
+}
+
+void FillModels() {
+    HWND m = Ctl(IdModel);
+    SendMessageW(m, CB_RESETCONTENT, 0, 0);
+    for (const auto& mi : kModels) {
+        std::wstring t = std::to_wstring(mi.id) + L" – " + mi.name;
+        if (!ModelInstalled(mi.id)) t += L" (missing)";
+        SendMessageW(m, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.c_str()));
+    }
+    SendMessageW(m, CB_SETCURSEL, (g.s.model >= 0 && g.s.model < kNumModels) ? g.s.model : 1, 0);
+}
+
+void LoadKeys() {
+    ui::KeySet(Ctl(IdKeyCenter), g.s.keyCenter);
+    ui::KeySet(Ctl(IdKeyCenter2), g.s.keyCenter2);
+    ui::KeySet(Ctl(IdKeyToggle), g.s.keyToggle);
+    ui::KeySet(Ctl(IdKeyToggle2), g.s.keyToggle2);
+}
+
+void LoadControls() {
+    g.loading = true;
+    ui::ToggleSet(Ctl(IdHideCam), g.s.hideCamera);
+    ui::SliderSet(Ctl(IdSmoothRot), g.s.smoothRot);
+    ui::SliderSet(Ctl(IdSmoothPos), g.s.smoothPos);
+    ui::SliderSet(Ctl(IdSteady), g.s.steady);
+    LoadKeys();
+
+    HWND dev = Ctl(IdDevice);
+    SendMessageW(dev, CB_RESETCONTENT, 0, 0);
+    for (const auto& n : Camera::ListDevices()) SendMessageW(dev, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(n.c_str()));
+    SendMessageW(dev, CB_SETCURSEL, g.s.device, 0);
+    FillModels();
+    g.loading = false;
+    FillFov();
+    ShowAxis(g.axis);
+}
+
+HWND DialogOwner();
+
+// Auflösungen und Bildraten, die die Kamera anbietet (doppelte zusammengefasst)
+void FillModes() {
+    HWND c = Ctl(IdCamMode);
+    if (!c) return;
+    std::vector<CameraMode> list;
+    for (const auto& m : g.engine.Modes()) {
+        if (m.width < 320 || m.fps < 10) continue;
+        const int fps = static_cast<int>(std::lround(m.fps));
+        bool dup = false;
+        for (const auto& o : list)
+            dup |= o.width == m.width && o.height == m.height && static_cast<int>(std::lround(o.fps)) == fps;
+        if (!dup) list.push_back(m);
+    }
+    // Nur sinnvolle Bildraten: je Auflösung die höchste, dazu alles ab 30 fps
+    std::vector<CameraMode> keep;
+    for (const auto& m : list) {
+        double best = 0;
+        for (const auto& o : list)
+            if (o.width == m.width && o.height == m.height) best = (std::max)(best, o.fps);
+        if (m.fps >= 29.5 || std::fabs(m.fps - best) < 0.5) keep.push_back(m);
+    }
+    list.swap(keep);
+    std::sort(list.begin(), list.end(), [](const CameraMode& a, const CameraMode& b) {
+        const double aa = static_cast<double>(a.width) * a.height, bb = static_cast<double>(b.width) * b.height;
+        return aa != bb ? aa < bb : a.fps < b.fps;
+    });
+    g.loading = true;
+    SendMessageW(c, CB_RESETCONTENT, 0, 0);
+    int sel = -1;
+    const double curFps = g.engine.CameraFps();
+    for (size_t i = 0; i < list.size(); ++i) {
+        const CameraMode& m = list[i];
+        const int fps = static_cast<int>(std::lround(m.fps));
+        wchar_t b[96];
+        swprintf_s(b, L"%u \u00D7 %u   \u00B7   %d fps%s", m.width, m.height, fps,
+                   (m.width == 640 && m.height == 480 && fps == 30) ? L"   (default)" : L"");
+        SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(b));
+        if (m.width == g.engine.CameraWidth() && std::fabs(m.fps - curFps) < 1.0 &&
+            static_cast<int>(m.height) == g.s.camHeight)
+            sel = static_cast<int>(i);
+    }
+    if (sel < 0)  // tatsächlicher Modus weicht vom Wunsch ab: passenden Eintrag suchen
+        for (size_t i = 0; i < list.size(); ++i)
+            if (list[i].width == g.engine.CameraWidth() && std::fabs(list[i].fps - curFps) < 1.0) sel = static_cast<int>(i);
+    SendMessageW(c, CB_SETCURSEL, sel, 0);
+    g.modeList = list;
+    g.loading = false;
+}
+
+void RestartEngine() {
+    g.engine.Stop();
+    std::string err;
+    if (!g.engine.Start(g.s, err)) {
+        g.startError = err;
+    } else {
+        g.startError.clear();
+    }
+    g.zAvg = 0;
+    g.zCount = 0;
+    FillModes();
+}
+
+// Bildwinkel aus dem echten Abstand zur Kamera bestimmen: der gemessene Abstand ist proportional
+// zur angenommenen Brennweite, also Brennweite im Verhältnis echt / gemessen korrigieren.
+void Calibrate() {
+    const float real = ComboValue(Ctl(IdCalibDist), false);
+    if (real < 20 || real > 300) {
+        MessageBoxW(DialogOwner(), L"Please enter your distance to the camera in cm (20 – 300).", L"FaceTrack",
+                    MB_ICONINFORMATION);
+        return;
+    }
+    if (!g.live.raw.valid || g.zCount < 15 || g.zAvg < 10) {
+        MessageBoxW(DialogOwner(), L"FaceTrack does not see your face right now.\nSit in front of the camera and try again.",
+                    L"FaceTrack", MB_ICONINFORMATION);
+        return;
+    }
+    const double w = g.engine.CameraWidth() ? g.engine.CameraWidth() : 640;
+    const double kPi = 3.14159265358979;
+    const double fOld = (w / 2.0) / std::tan(g.s.fov * kPi / 360.0);
+    const double measured = g.zAvg;
+    const double fNew = fOld * real / measured;
+    double fov = 2.0 * std::atan((w / 2.0) / fNew) * 180.0 / kPi;
+    fov = (std::max)(30.0, (std::min)(130.0, fov));
+    const float old = g.s.fov;
+    g.s.fov = static_cast<float>(std::round(fov));
+    FillFov();
+    SettingsChanged();
+    g.zAvg = 0;
+    g.zCount = 0;
+    wchar_t b[256];
+    swprintf_s(b, L"Field of view set to %.0f° (was %.0f°).\n\nFaceTrack measured %.0f cm, you entered %.0f cm.",
+               g.s.fov, old, measured, real);
+    MessageBoxW(DialogOwner(), b, L"FaceTrack – calibrated", MB_ICONINFORMATION);
+}
+
+// Eingetippter oder gewählter Wert für Max. Kopf / Max. DCS / Bildwinkel übernehmen
+void ApplyComboValue(int id, float v) {
+    if (v <= 0) return;
+    if (id == IdFov) {
+        v = v < 20 ? 20 : (v > 160 ? 160 : v);
+        if (std::fabs(v - g.s.fov) < 0.01f) return;
+        g.s.fov = v;
+        SettingsChanged();
+        return;
+    }
+    AxisSettings& ax = g.s.axis[g.axis];
+    const float hi = IsRotation(g.axis) ? 180.0f : 100.0f;
+    v = v < 1 ? 1 : (v > hi ? hi : v);
+    float& cur = (id == IdMaxIn) ? ax.maxIn : ax.maxOut;
+    if (std::fabs(v - cur) < 0.01f) return;
+    // Kurve mit skalieren, damit ihre Form erhalten bleibt
+    const float f = v / cur;
+    for (auto& p : ax.curve.points) (id == IdMaxIn ? p.in : p.out) *= f;
+    cur = v;
+    InvalidateRect(g.curve, nullptr, FALSE);
+    SettingsChanged();
+}
+
+// ---------- Profile ----------
+// Tasten und Fensterzustand gelten für alle Profile (settings.ini neben der .exe),
+// alles andere gehört zum Profil (Dokumente\FaceTrack\<Name>.ini).
+
+void KeepGlobal(Settings& n, const Settings& from) {
+    n.compact = from.compact;
+    n.trayHintShown = from.trayHintShown;
+    n.keyCenter = from.keyCenter;
+    n.keyCenter2 = from.keyCenter2;
+    n.keyToggle = from.keyToggle;
+    n.keyToggle2 = from.keyToggle2;
+}
+
+void SaveAll() {
+    g.s.Save(g.ini);
+    WritePrivateProfileStringW(L"Profil", L"Name", g.profile.c_str(), g.ini.c_str());
+    if (!g.profile.empty()) g.s.Save(ProfilePath(g.profile));
+}
+
+void FillProfiles() {
+    HWND c = Ctl(IdProfile);
+    if (!c) return;
+    g.loading = true;
+    SendMessageW(c, CB_RESETCONTENT, 0, 0);
+    int sel = 0;
+    const auto list = ListProfiles();
+    for (size_t i = 0; i < list.size(); ++i) {
+        SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(list[i].c_str()));
+        if (_wcsicmp(list[i].c_str(), g.profile.c_str()) == 0) sel = static_cast<int>(i);
+    }
+    SendMessageW(c, CB_SETCURSEL, sel, 0);
+    g.loading = false;
+    if (g.set) InvalidateRect(g.set, nullptr, FALSE);
+}
+
+// Beim Start: zuletzt benutztes Profil laden, sonst "Default" aus den aktuellen Einstellungen anlegen.
+void InitProfiles() {
+    wchar_t b[260] = {};
+    GetPrivateProfileStringW(L"Profil", L"Name", L"", b, 260, g.ini.c_str());
+    std::wstring name = b;
+    if (name.empty()) name = L"Default";  // frisch installiert: mitgeliefertes Standardprofil
+    if (GetFileAttributesW(ProfilePath(name).c_str()) != INVALID_FILE_ATTRIBUTES) {
+        Settings n;
+        n.Load(ProfilePath(name));
+        KeepGlobal(n, g.s);
+        g.s = n;
+    } else {
+        name = L"Default";
+        if (GetFileAttributesW(ProfilePath(name).c_str()) == INVALID_FILE_ATTRIBUTES) g.s.Save(ProfilePath(name));
+    }
+    g.profile = name;
+}
+
+void SwitchProfile(const std::wstring& name) {
+    if (_wcsicmp(name.c_str(), g.profile.c_str()) != 0) SaveAll();  // altes Profil sichern
+    Settings n;
+    n.Load(ProfilePath(name));
+    KeepGlobal(n, g.s);
+    const bool restart = n.device != g.s.device || n.model != g.s.model;
+    g.s = n;
+    g.profile = name;
+    g.engine.UpdateSettings(g.s);
+    if (restart) RestartEngine();
+    LoadControls();
+    FillProfiles();
+    SaveAll();
+    InvalidateRect(g.wnd, nullptr, FALSE);
+}
+
+std::wstring Stem(const std::wstring& path) {
+    std::wstring n = path.substr(path.find_last_of(L"\\/") + 1);
+    const size_t dot = n.find_last_of(L'.');
+    return dot == std::wstring::npos ? n : n.substr(0, dot);
+}
+
+HWND DialogOwner() { return g.set && IsWindowVisible(g.set) ? g.set : g.wnd; }
+
+void SaveProfileAs() {
+    wchar_t file[MAX_PATH] = {};
+    wcsncpy_s(file, (g.profile + L" copy").c_str(), _TRUNCATE);
+    const std::wstring dir = ProfilesDir();
+    OPENFILENAMEW o{sizeof(o)};
+    o.hwndOwner = DialogOwner();
+    o.lpstrFilter = L"FaceTrack profile (*.ini)\0*.ini\0";
+    o.lpstrFile = file;
+    o.nMaxFile = MAX_PATH;
+    o.lpstrInitialDir = dir.c_str();
+    o.lpstrDefExt = L"ini";
+    o.lpstrTitle = L"Save profile as";
+    o.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&o)) return;
+    SaveAll();  // aktuelles Profil sichern
+    g.profile = Stem(file);  // Profile liegen immer im Profilordner
+    SaveAll();
+    FillProfiles();
+}
+
+void ImportOpenTrackProfile() {
+    wchar_t file[MAX_PATH] = {};
+    std::wstring dir = ProfilesDir();
+    dir = dir.substr(0, dir.find_last_of(L"\\/"));  // Dokumente
+    for (const wchar_t* sub : {L"\\opentrack-2.3", L"\\opentrack"}) {
+        if (GetFileAttributesW((dir + sub).c_str()) != INVALID_FILE_ATTRIBUTES) {
+            dir += sub;
+            break;
+        }
+    }
+    OPENFILENAMEW o{sizeof(o)};
+    o.hwndOwner = DialogOwner();
+    o.lpstrFilter = L"opentrack profile (*.ini)\0*.ini\0All files\0*.*\0";
+    o.lpstrFile = file;
+    o.nMaxFile = MAX_PATH;
+    o.lpstrInitialDir = dir.c_str();
+    o.lpstrTitle = L"Import opentrack settings";
+    o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&o)) return;
+
+    Settings n;
+    std::wstring notes;
+    std::string err;
+    if (!ImportOpenTrack(file, g.s, Camera::ListDevices(), n, notes, err)) {
+        MessageBoxW(DialogOwner(), (L"Import failed: " + Widen(err)).c_str(), L"FaceTrack", MB_ICONERROR);
+        return;
+    }
+    SaveAll();  // aktuelles Profil sichern
+    const std::wstring name = UniqueProfileName(Stem(file));
+    n.Save(ProfilePath(name));
+    SwitchProfile(name);
+    // Tasten aus opentrack übernehmen (gelten für alle Profile)
+    g.s.keyCenter = n.keyCenter;
+    g.s.keyCenter2 = n.keyCenter2;
+    g.s.keyToggle = n.keyToggle;
+    g.s.keyToggle2 = n.keyToggle2;
+    LoadKeys();
+    SettingsChanged();
+    const std::wstring msg = L"Imported as profile \"" + name + L"\":\n\n" + notes +
+                             L"\nPlease check the direction of each axis in DCS and use Invert if needed.";
+    MessageBoxW(DialogOwner(), msg.c_str(), L"FaceTrack – opentrack import", MB_ICONINFORMATION);
+}
+
+// ---------- Vorschau ----------
+
+struct GrayBitmapInfo {
+    BITMAPINFOHEADER hdr;
+    RGBQUAD pal[256];
+};
+
+void Pill(HDC dc, RECT r, const std::wstring& text, COLORREF dot, COLORREF fg) {
+    // halbtransparente Fläche über dem Kamerabild statt schwarzem Kasten
+    ui::FillRoundAlpha(dc, r, (r.bottom - r.top) / 2, ui::C.bg, 200);
+    ui::Dot(dc, r.left + S(14), (r.top + r.bottom) / 2, S(4), dot);
+    r.left += S(26);
+    ui::Text(dc, text, r, ui::fSmall, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+}
+
+void PaintPreview(HWND h) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    const int cw = rc.right, ch = rc.bottom;
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, cw, ch);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    HBRUSH bgb = CreateSolidBrush(ui::C.preview);
+    FillRect(mem, &rc, bgb);
+    DeleteObject(bgb);
+    SetBkMode(mem, TRANSPARENT);
+
+
+    const LiveState& st = g.live;
+    const uint32_t w = st.w, hh = st.h;
+    if (w && hh) {
+        const double scale = (std::min)(static_cast<double>(cw) / w, static_cast<double>(ch) / hh);
+        const int dw = static_cast<int>(w * scale), dh = static_cast<int>(hh * scale);
+        const int dx = (cw - dw) / 2, dy = (ch - dh) / 2;
+        if (!g.s.hideCamera && st.gray.size() >= static_cast<size_t>(w) * hh) {
+            static GrayBitmapInfo bi = [] {
+                GrayBitmapInfo b{};
+                for (int i = 0; i < 256; ++i) b.pal[i].rgbRed = b.pal[i].rgbGreen = b.pal[i].rgbBlue = static_cast<BYTE>(i);
+                return b;
+            }();
+            bi.hdr.biSize = sizeof(BITMAPINFOHEADER);
+            bi.hdr.biWidth = static_cast<LONG>(w);
+            bi.hdr.biHeight = -static_cast<LONG>(hh);
+            bi.hdr.biPlanes = 1;
+            bi.hdr.biBitCount = 8;
+            bi.hdr.biCompression = BI_RGB;
+            bi.hdr.biClrUsed = 256;
+            SetStretchBltMode(mem, HALFTONE);
+            // DIB-Zeilen müssen auf 4 Byte ausgerichtet sein: bei krummen Breiten umkopieren
+            const uint8_t* pixels = st.gray.data();
+            static std::vector<uint8_t> padded;
+            if (w % 4) {
+                const size_t stride = (w + 3) & ~3u;
+                padded.resize(stride * hh);
+                for (uint32_t y = 0; y < hh; ++y) std::memcpy(&padded[y * stride], &st.gray[static_cast<size_t>(y) * w], w);
+                pixels = padded.data();
+            }
+            StretchDIBits(mem, dx, dy, dw, dh, 0, 0, static_cast<int>(w), static_cast<int>(hh), pixels,
+                          reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, SRCCOPY);
+        }
+        auto X = [&](float v) { return dx + static_cast<int>(v * scale); };
+        auto Y = [&](float v) { return dy + static_cast<int>(v * scale); };
+        if (st.face.found) {
+            for (const auto& l : st.face.lm) {
+                ui::Dot(mem, X(l.x), Y(l.y), S(2), l.conf >= 0.5f ? ui::C.good : ui::C.warn);
+            }
+        }
+        if (st.axesOk) {
+            const COLORREF col[3] = {ui::C.bad, ui::C.good, ui::C.accent};
+            for (int i = 0; i < 3; ++i) {
+                HPEN pen = CreatePen(PS_SOLID, S(3), col[i]);
+                HGDIOBJ old = SelectObject(mem, pen);
+                MoveToEx(mem, X(st.axes[0][0]), Y(st.axes[0][1]), nullptr);
+                LineTo(mem, X(st.axes[i + 1][0]), Y(st.axes[i + 1][1]));
+                SelectObject(mem, old);
+                DeleteObject(pen);
+            }
+        }
+    }
+
+    // Zustand oben links
+    const wchar_t* tag = nullptr;
+    COLORREF tagCol = ui::C.warn;
+    if (!g.engine.Running()) {
+        tag = L"Tracking stopped";
+        tagCol = ui::C.bad;
+    } else if (st.paused) {
+        tag = L"Frozen";
+        tagCol = ui::C.accent;
+    } else if (!st.face.found) {
+        tag = L"Looking for your face …";
+        tagCol = ui::C.warn;
+    } else {
+        tag = L"Tracking";
+        tagCol = ui::C.good;
+    }
+    {
+        SIZE sz{};
+        HGDIOBJ of = SelectObject(mem, ui::fSmall);
+        GetTextExtentPoint32W(mem, tag, static_cast<int>(wcslen(tag)), &sz);
+        SelectObject(mem, of);
+        RECT pr{S(14), S(14), S(14) + sz.cx + S(40), S(14) + S(28)};
+        Pill(mem, pr, tag, tagCol, ui::C.text);
+    }
+
+    // Leere Zustände mittig: kurz sagen, was los ist und was hilft
+    auto EmptyState = [&](const wchar_t* title, const std::wstring& hint) {
+        RECT tr{S(32), ch / 2 - S(34), cw - S(32), ch / 2 - S(8)};
+        ui::Text(mem, title, tr, ui::fCaption, ui::C.text, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        RECT hr{S(40), ch / 2 - S(2), cw - S(40), ch / 2 + S(54)};
+        ui::Text(mem, hint, hr, ui::fSmall, ui::C.dim, DT_CENTER | DT_WORDBREAK);
+    };
+    if (!g.engine.Running()) {
+        const std::wstring e = Widen(g.startError.empty() ? st.error : g.startError);
+        if (e.empty()) {
+            EmptyState(L"Starting your camera …", L"This only takes a moment.");
+        } else {
+            EmptyState(L"The camera isn\u2019t available",
+                       e + L"\nClose other apps that use it, or pick another camera in Settings \u203A Camera & model.");
+        }
+    } else if (!st.face.found && !st.paused && (g.s.hideCamera || st.w == 0)) {
+        EmptyState(L"Can\u2019t see your face yet", L"Sit in front of the camera, with some light on your face.");
+    }
+
+    // Kopfhaltung unten
+    if (st.centered.valid) {
+        wchar_t b[160];
+        swprintf_s(b, L"Yaw %+.1f°   Pitch %+.1f°   Roll %+.1f°      X %+.1f   Y %+.1f   Z %+.1f cm", st.centered.yaw,
+                   st.centered.pitch, st.centered.roll, st.centered.x, st.centered.y, st.centered.z);
+        RECT br{S(10), ch - S(38), cw - S(10), ch - S(10)};
+        ui::FillRoundAlpha(mem, br, S(10), ui::C.bg, 200);
+        br.left += S(14);
+        ui::Text(mem, b, br, ui::fSmall, ui::C.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else if (g.s.hideCamera) {
+        RECT br{0, ch - S(30), cw - S(12), ch};
+        ui::Text(mem, L"Camera image hidden", br, ui::fSmall, ui::C.dim, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
+LRESULT CALLBACK PreviewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PaintPreview(h);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// ---------- Zeichenhilfen ----------
+
+void Label(HDC dc, int x, int y, int w, const std::wstring& t, bool dim = true) {
+    RECT r{S(x), S(y), S(x + w), S(y + 18)};
+    ui::Text(dc, t, r, ui::fSmall, dim ? ui::C.dim : ui::C.text, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+void Para(HDC dc, int x, int y, int w, int h, const std::wstring& t) {
+    RECT r{S(x), S(y), S(x + w), S(y + h)};
+    ui::Text(dc, t, r, ui::fSmall, ui::C.dim, DT_LEFT | DT_WORDBREAK);
+}
+
+void Cap(HDC dc, int x, int y, int w, const std::wstring& t) {
+    ui::Caption(dc, t, RECT{S(x), S(y), S(x + w), S(y + 18)}, ui::C.text);
+}
+
+void Tile(HDC dc, int x, int y, int w, const std::wstring& value, const wchar_t* label, COLORREF valueCol, bool low = false) {
+    RECT r{S(x), S(y), S(x + w), S(y + 50)};
+    ui::FillRound(dc, r, S(ui::kRadiusTile), ui::C.control, ui::C.control);
+    RECT v{r.left + S(12), r.top + S(5), r.right - S(8), r.top + S(30)};
+    ui::Text(dc, value, v, ui::fValue, valueCol, DT_LEFT | DT_SINGLELINE);
+    RECT l{r.left + S(12), r.top + S(30), r.right - S(4), r.bottom - S(3)};
+    // Zustand nicht nur über Farbe: zu niedrige Werte bekommen ein Wort dazu
+    ui::Text(dc, low ? L"low" : label, l, low ? ui::fBold : ui::fSmall, low ? ui::C.warn : ui::C.dim,
+             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+void HeaderPill(HDC dc, int& right, const std::wstring& text, COLORREF dot) {
+    SIZE sz{};
+    HGDIOBJ of = SelectObject(dc, ui::fSmall);
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &sz);
+    SelectObject(dc, of);
+    const int w = sz.cx + S(38);
+    RECT r{right - w, S(20), right, S(48)};
+    ui::FillRound(dc, r, (r.bottom - r.top) / 2, ui::C.card, ui::C.border);
+    ui::Dot(dc, r.left + S(15), (r.top + r.bottom) / 2, S(4), dot);
+    RECT t{r.left + S(26), r.top, r.right, r.bottom};
+    ui::Text(dc, text, t, ui::fSmall, ui::C.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    right = r.left - S(8);
+}
+
+struct Canvas {
+    HWND h;
+    PAINTSTRUCT ps{};
+    HDC hdc = nullptr, mem = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    RECT rc{};
+    explicit Canvas(HWND w) : h(w) {
+        hdc = BeginPaint(h, &ps);
+        GetClientRect(h, &rc);
+        mem = CreateCompatibleDC(hdc);
+        bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+        old = SelectObject(mem, bmp);
+        HBRUSH bg = CreateSolidBrush(ui::C.bg);
+        FillRect(mem, &rc, bg);
+        DeleteObject(bg);
+        SetBkMode(mem, TRANSPARENT);
+    }
+    ~Canvas() {
+        BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+    }
+};
+
+// ---------- Hauptfenster ----------
+
+void PaintMain(HWND h) {
+    Canvas cv(h);
+    HDC mem = cv.mem;
+
+    // Kopf: Symbol und Name
+    {
+        static HICON logo = ui::AppIcon(S(36));
+        DrawIconEx(mem, S(24), S(16), logo, S(36), S(36), 0, nullptr, DI_NORMAL);
+        RECT tr{S(70), S(12), S(320), S(42)};
+        ui::Text(mem, L"FaceTrack", tr, ui::fTitle, ui::C.text, DT_LEFT | DT_SINGLELINE);
+        RECT sr{S(71), S(40), S(320), S(58)};
+        ui::Text(mem, L"Head tracking for DCS", sr, ui::fSmall, ui::C.dim, DT_LEFT | DT_SINGLELINE);
+    }
+
+    const LiveState& st = g.live;
+    const TrackStats& s = st.stats;
+    int right = S(kMainW - 20);
+    if (s.gameReadsPerSec > 0.5) {
+        wchar_t b[64];
+        swprintf_s(b, L"DCS  ·  %.0f/s", s.gameReadsPerSec);
+        HeaderPill(mem, right, b, ui::C.good);
+    } else {
+        HeaderPill(mem, right, L"Waiting for DCS", ui::C.dim);
+    }
+    HeaderPill(mem, right, g.registered ? L"Registered" : L"Not registered", g.registered ? ui::C.good : ui::C.bad);
+
+    // Karten
+    for (const Card& c : kCards) {
+        const RECT r = Scaled(c.r);
+        ui::FillRound(mem, r, S(ui::kRadiusCard), ui::C.card, ui::C.border);
+        if (c.title)
+            ui::Caption(mem, c.title, RECT{r.left + S(ui::kPadCard), r.top + S(12), r.right - S(ui::kPadCard), r.top + S(32)},
+                        ui::C.text);
+    }
+
+    // Kamera-Info rechts im Titel der Kamera-Karte
+    if (!st.cameraInfo.empty()) {
+        RECT ci{S(150), S(84), S(524), S(104)};
+        ui::Text(mem, Widen(st.cameraInfo), ci, ui::fSmall, ui::C.dim, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    // Status-Werte
+    {
+        const bool run = g.engine.Running();
+        wchar_t v[5][32];
+        swprintf_s(v[0], L"%.0f", run ? s.fps : 0.0);
+        swprintf_s(v[1], L"%.1f %%", run ? s.cpuTotal : 0.0);
+        swprintf_s(v[2], L"%.1f ms", run ? s.lmMs : 0.0);
+        swprintf_s(v[3], L"%.0f %%", run ? s.foundPct : 0.0);
+        if (st.raw.valid) swprintf_s(v[4], L"%.0f cm", st.raw.z);
+        else swprintf_s(v[4], L"–");
+        const wchar_t* labels[5] = {L"Frames / s", L"CPU total", L"AI per frame", L"Face found", L"Distance"};
+        const bool lowFps = run && s.fps < 20, lowFace = run && s.foundPct < 90;
+        const bool low[5] = {lowFps, false, false, lowFace, false};
+        for (int i = 0; i < 5; ++i) Tile(mem, 36 + i * 98, 582, 90, v[i], labels[i], low[i] ? ui::C.warn : ui::C.text, low[i]);
+    }
+
+    // Profil-Leiste
+    ui::Caption(mem, L"Profile", RECT{S(36), S(668), S(110), S(696)}, ui::C.text);
+}
+
+void RefreshStatus() {
+    RECT r = Scaled(kHeaderRect);
+    InvalidateRect(g.wnd, &r, FALSE);
+    r = Scaled(kStatsRect);
+    InvalidateRect(g.wnd, &r, FALSE);
+    RECT ci{S(150), S(80), S(530), S(108)};
+    InvalidateRect(g.wnd, &ci, FALSE);
+    ui::ButtonSetText(Ctl(IdPause), g.live.paused ? L"Resume" : L"Freeze");
+}
+
+void CreateMainControls() {
+    WNDCLASSW pc{};
+    pc.lpfnWndProc = PreviewProc;
+    pc.hInstance = g.inst;
+    pc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    pc.lpszClassName = L"FaceTrackPreview";
+    RegisterClassW(&pc);
+    g.preview = CreateWindowExW(0, L"FaceTrackPreview", L"", WS_CHILD | WS_VISIBLE, S(36), S(112), S(488), S(366), g.wnd,
+                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IdPreview)), g.inst, nullptr);
+
+    ui::Toggle(g.wnd, IdHideCam, L"Hide camera image", 36, 488, 190, 30);
+    ui::Button(g.wnd, IdCenter, L"Center", 298, 487, 110, 32, ui::kPrimary);
+    ui::Button(g.wnd, IdPause, L"Freeze", 414, 487, 110, 32);
+
+    ui::Combo(g.wnd, IdProfile, 112, 667, 260, 30);
+    ui::Button(g.wnd, IdOpenSettings, L"Settings  \u203A", 384, 666, 140, 32);
+}
+
+// ---------- Einstellungsfenster ----------
+
+void ShowPage(int p) {
+    g.page = p;
+    for (int i = 0; i < kNumPages; ++i) ui::ButtonSetSelected(Ctl(IdNavFirst + i), i == p);
+    for (const auto& [page, h] : g.pageCtls) ShowWindow(h, page == p ? SW_SHOW : SW_HIDE);
+    InvalidateRect(g.set, nullptr, FALSE);
+}
+
+void PaintSettings(HWND h) {
+    Canvas cv(h);
+    HDC mem = cv.mem;
+    ui::FillRound(mem, Scaled(kNavPanel), S(ui::kRadiusCard), ui::C.card, ui::C.border);
+    ui::FillRound(mem, Scaled(kContent), S(ui::kRadiusCard), ui::C.card, ui::C.border);
+    Cap(mem, 32, 30, 150, L"Settings");
+    Para(mem, 32, 556, 150, 40, L"Changes are saved\nautomatically.");
+
+    // Seitentitel
+    RECT tr{S(kL), S(22), S(kR), S(58)};
+    ui::Text(mem, kPageNames[g.page], tr, ui::fTitle, ui::C.text, DT_LEFT | DT_SINGLELINE);
+
+    switch (g.page) {
+        case kPageAxes: {
+            const AxisSettings& d = Defaults().axis[g.axis];
+            const wchar_t* unit = IsRotation(g.axis) ? L"°" : L" cm";
+            Para(mem, kL, 58, kR - kL, 20, L"How far your head moves (left) maps to how far the view moves in DCS (up).");
+            Label(mem, 452, 440, 84, L"Max. head");
+            Label(mem, 540, 440, 84, L"Max. DCS");
+            Label(mem, 452, 496, 84, L"default " + Num(d.maxIn) + unit);
+            Label(mem, 540, 496, 84, L"default " + Num(d.maxOut) + unit);
+            Para(mem, kL, 530, kR - kL, 60,
+                 L"Left click in the graph: add or drag a point.  Right click: delete it.\n"
+                 L"The green marker shows where your head is right now.  \u21C4 = axis inverted.");
+            break;
+        }
+        case kPageSmoothing:
+            Para(mem, kL, 58, kR - kL, 20, L"Fast head movements always come through directly.");
+            Cap(mem, kL, 92, 400, L"Smoothing rotation");
+            Para(mem, kL, 150, kR - kL, 34, L"How calm turning and nodding look. Right = calmer, with a little more delay.");
+            Cap(mem, kL, 196, 400, L"Smoothing position");
+            Para(mem, kL, 254, kR - kL, 34, L"The same for leaning (X / Y / Z).");
+            Cap(mem, kL, 300, 400, L"Anti-shake when still");
+            Para(mem, kL, 358, kR - kL, 60,
+                 L"While you hold your head still, a soft dead zone swallows small shakes and jitter. "
+                 L"It shrinks as soon as you move, so looking around stays direct. Right = steadier view.");
+            break;
+        case kPageHotkeys: {
+            Para(mem, kL, 58, kR - kL, 20, L"Work while DCS is in the foreground. Two bindings per action.");
+            Cap(mem, kL, 92, 300, L"Center view");
+            Cap(mem, kL, 186, 300, L"Freeze on / off");
+            Label(mem, kL, 116, 200, L"Binding 1");
+            Label(mem, 504, 116, 200, L"Binding 2");
+            Label(mem, kL, 210, 200, L"Binding 1");
+            Label(mem, 504, 210, 200, L"Binding 2");
+            Para(mem, kL, 284, kR - kL, 60,
+                 L"Click a box, then press a key (with Ctrl / Shift / Alt if you like), a mouse button "
+                 L"(middle or side buttons) or any joystick / HOTAS / gamepad button.  Del clears, Esc cancels.");
+            Cap(mem, kL, 356, 300, L"Joysticks found");
+            std::wstring list;
+            for (const auto& n : g.joy.Names()) list += L"\u2022  " + n + L"\n";
+            if (list.empty()) list = L"No joystick, HOTAS or gamepad connected.";
+            Para(mem, kL, 380, 380, 200, list);
+            break;
+        }
+        case kPageCamera:
+            Para(mem, kL, 58, kR - kL, 20, L"Which webcam, picture mode and tracking model to use.");
+            Cap(mem, kL, 86, 300, L"Camera");
+            Cap(mem, kL, 150, 300, L"Resolution & frame rate");
+            Para(mem, kL, 206, kR - kL, 36,
+                 L"60 fps feels smoother and quicker, but needs about twice the CPU for tracking. "
+                 L"A higher resolution only helps if you sit far away from the camera.");
+            Cap(mem, kL, 250, 300, L"Tracking model");
+            Para(mem, kL, 306, kR - kL, 20, L"Higher = more accurate and steadier, but a bit more CPU.  Default: 1 – Balanced.");
+            Cap(mem, kL, 344, 300, L"Field of view of your webcam");
+            Label(mem, kL, 370, 130, L"Angle");
+            Label(mem, 372, 370, 200, L"Your eyes to the camera");
+            Label(mem, kL, 424, 130, L"default " + Num(kDefaultFov) + L"°");
+            Para(mem, kL, 470, kR - kL, 120,
+                 L"FaceTrack uses the viewing angle of your webcam to judge how far away you sit; it mainly affects "
+                 L"leaning (X / Y / Z).  Easiest: sit normally, measure the distance from the camera to your eyes, "
+                 L"enter it and click Calibrate.  FaceTrack then works out the angle for you.  "
+                 L"Calibrate again after changing the resolution.");
+            break;
+        case kPageProfiles: {
+            Para(mem, kL, 58, kR - kL, 20, L"Switch profiles in the main window.");
+            Cap(mem, kL, 92, 300, L"Active profile");
+            RECT pn{S(kL), S(112), S(kR), S(140)};
+            ui::Text(mem, g.profile, pn, ui::fValue, ui::C.accent, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            Para(mem, kL, 206, kR - kL, 100,
+                 L"Profiles are .ini files in " + ProfilesDir() +
+                     L". Axes, curves, smoothing and camera are saved to the active profile automatically.\n\n"
+                     L"Hotkeys are the same for every profile; they are stored in settings.ini next to facetrack.exe.");
+            break;
+        }
+    }
+}
+
+HWND OnPage(int page, HWND h) {
+    g.pageCtls.push_back({page, h});
+    return h;
+}
+
+void CreateSettingsControls() {
+    HWND w = g.set;
+    for (int i = 0; i < kNumPages; ++i)
+        ui::Button(w, IdNavFirst + i, kPageNames[i], 28, 60 + i * 44, 156, 36, ui::kSegment);
+
+    // Achsen
+    for (int i = 0; i < kNumAxes; ++i)
+        OnPage(kPageAxes, ui::Button(w, IdAxisFirst + i, AxisName(i), kL + i * 90, 86, 86, 32, ui::kSegment));
+    g.curve = OnPage(kPageAxes, CreateCurveEditor(w, IdCurve, S(kL), S(128), S(kR - kL), S(300)));
+    OnPage(kPageAxes, ui::Toggle(w, IdEnabled, L"Enabled", kL, 458, 100, 30));
+    OnPage(kPageAxes, ui::Toggle(w, IdInvert, L"Invert", 338, 458, 100, 30));
+    OnPage(kPageAxes, ui::Combo(w, IdMaxIn, 452, 458, 80, 30, true));
+    OnPage(kPageAxes, ui::Combo(w, IdMaxOut, 540, 458, 80, 30, true));
+    OnPage(kPageAxes, ui::Button(w, IdLinear, L"Linear", 632, 457, 64, 32));
+    OnPage(kPageAxes, ui::Button(w, IdResetAxis, L"Default", 704, 457, 64, 32));
+
+    // Glättung
+    OnPage(kPageSmoothing, ui::Slider(w, IdSmoothRot, kL, 114, kR - kL, 30));
+    OnPage(kPageSmoothing, ui::Slider(w, IdSmoothPos, kL, 218, kR - kL, 30));
+    OnPage(kPageSmoothing, ui::Slider(w, IdSteady, kL, 322, kR - kL, 30));
+
+    // Tasten
+    OnPage(kPageHotkeys, ui::KeyBox(w, IdKeyCenter, kL, 134, 264, 32));
+    OnPage(kPageHotkeys, ui::KeyBox(w, IdKeyCenter2, 504, 134, 264, 32));
+    OnPage(kPageHotkeys, ui::KeyBox(w, IdKeyToggle, kL, 228, 264, 32));
+    OnPage(kPageHotkeys, ui::KeyBox(w, IdKeyToggle2, 504, 228, 264, 32));
+    OnPage(kPageHotkeys, ui::Button(w, IdJoyRescan, L"Search again", 628, 376, 140, 32));
+
+    // Kamera & Modell
+    OnPage(kPageCamera, ui::Combo(w, IdDevice, kL, 106, kR - kL, 30));
+    OnPage(kPageCamera, ui::Combo(w, IdCamMode, kL, 170, kR - kL, 30));
+    OnPage(kPageCamera, ui::Combo(w, IdModel, kL, 270, kR - kL, 30));
+    OnPage(kPageCamera, ui::Combo(w, IdFov, kL, 390, 120, 30, true));
+    HWND dist = OnPage(kPageCamera, ui::Combo(w, IdCalibDist, 372, 390, 120, 30, true));
+    for (int cm = 40; cm <= 120; cm += 10)
+        SendMessageW(dist, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((std::to_wstring(cm) + L" cm").c_str()));
+    SendMessageW(dist, CB_SETCURSEL, 3, 0);  // 70 cm
+    OnPage(kPageCamera, ui::Button(w, IdCalibrate, L"Calibrate", 504, 389, 130, 32, ui::kPrimary));
+
+    // Profile
+    OnPage(kPageProfiles, ui::Button(w, IdProfileSave, L"Save as …", kL, 154, 170, 34));
+    OnPage(kPageProfiles, ui::Button(w, IdProfileImport, L"Import opentrack …", kL + 180, 154, 176, 34));
+    OnPage(kPageProfiles, ui::Button(w, IdProfileFolder, L"Open folder", kL + 366, 154, 170, 34));
+}
+
+// ---------- Befehle ----------
+
+void OnCommand(int id, int code) {
+    if (g.loading) return;
+    if (id >= IdAxisFirst && id < IdAxisFirst + kNumAxes && code == BN_CLICKED) {
+        ShowAxis(id - IdAxisFirst);
+        return;
+    }
+    if (id >= IdNavFirst && id < IdNavFirst + kNumPages && code == BN_CLICKED) {
+        ShowPage(id - IdNavFirst);
+        return;
+    }
+    AxisSettings& ax = g.s.axis[g.axis];
+    switch (id) {
+        case IdOpenSettings:
+            ShowSettings();
+            break;
+        case IdProfile:
+            if (code == CBN_SELCHANGE) {
+                wchar_t b[260] = {};
+                const LRESULT i = SendMessageW(Ctl(IdProfile), CB_GETCURSEL, 0, 0);
+                if (i >= 0) SendMessageW(Ctl(IdProfile), CB_GETLBTEXT, i, reinterpret_cast<LPARAM>(b));
+                if (b[0]) SwitchProfile(b);
+            }
+            break;
+        case IdProfileSave:
+            SaveProfileAs();
+            break;
+        case IdProfileImport:
+            ImportOpenTrackProfile();
+            break;
+        case IdProfileFolder:
+            ShellExecuteW(g.set, L"open", ProfilesDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case IdHideCam:
+            g.s.hideCamera = ui::ToggleGet(Ctl(IdHideCam));
+            SettingsChanged();
+            InvalidateRect(g.preview, nullptr, FALSE);
+            break;
+        case IdCenter:
+            g.engine.RequestCenter();
+            break;
+        case IdPause:
+            g.engine.TogglePause();
+            break;
+        case IdEnabled:
+            ax.enabled = ui::ToggleGet(Ctl(IdEnabled));
+            UpdateAxisButtons();
+            InvalidateRect(g.curve, nullptr, FALSE);
+            SettingsChanged();
+            break;
+        case IdInvert:
+            ax.invert = ui::ToggleGet(Ctl(IdInvert));
+            UpdateAxisButtons();
+            SettingsChanged();
+            break;
+        case IdMaxIn:
+        case IdMaxOut:
+        case IdFov:
+            if (code == CBN_SELCHANGE) {
+                ApplyComboValue(id, ComboValue(Ctl(id), true));
+            } else if (code == CBN_EDITCHANGE) {
+                g.pendingEdit = id;  // kurz nach dem letzten Tastendruck übernehmen
+                SetTimer(g.wnd, kTimerEdit, 700, nullptr);
+            } else if (code == CBN_KILLFOCUS) {
+                KillTimer(g.wnd, kTimerEdit);
+                g.pendingEdit = 0;
+                ApplyComboValue(id, ComboValue(Ctl(id), false));
+                if (id == IdFov) FillFov();
+                else FillAxisCombos();
+            }
+            break;
+        case IdLinear:
+            ax.curve.SetLinear(ax.maxIn, ax.maxOut);
+            InvalidateRect(g.curve, nullptr, FALSE);
+            SettingsChanged();
+            break;
+        case IdResetAxis:
+            g.s.ResetAxis(g.axis);
+            ShowAxis(g.axis);
+            SettingsChanged();
+            break;
+        case IdSmoothRot:
+        case IdSmoothPos:
+        case IdSteady:
+            if (code == ui::kSliderChanged) {
+                const int v = ui::SliderGet(Ctl(id));
+                (id == IdSmoothRot ? g.s.smoothRot : id == IdSmoothPos ? g.s.smoothPos : g.s.steady) = v;
+                SettingsChanged();
+            }
+            break;
+        case IdKeyCenter:
+        case IdKeyCenter2:
+        case IdKeyToggle:
+        case IdKeyToggle2:
+            if (code == ui::kKeyCaptureBegin) {
+                g.captureBox = Ctl(id);  // beim Eintragen keine Aktion auslösen
+                for (int i = 0; i < 3; ++i) g.mouseAtCapture[i] = AsyncDown(kMouseVk[i]);
+                g.joy.Poll();
+                g.joy.Poll();  // gerade gehaltene Knöpfe zählen nicht
+            } else if (code == ui::kKeyChanged) {
+                Hotkey& k = id == IdKeyCenter ? g.s.keyCenter : id == IdKeyCenter2 ? g.s.keyCenter2
+                          : id == IdKeyToggle ? g.s.keyToggle : g.s.keyToggle2;
+                k = ui::KeyGet(Ctl(id));
+                SettingsChanged();
+            } else if (code == ui::kKeyCaptureEnd) {
+                g.captureBox = nullptr;
+            }
+            break;
+        case IdCamMode:
+            if (code == CBN_SELCHANGE) {
+                const LRESULT i = SendMessageW(Ctl(IdCamMode), CB_GETCURSEL, 0, 0);
+                if (i >= 0 && static_cast<size_t>(i) < g.modeList.size()) {
+                    const CameraMode m = g.modeList[static_cast<size_t>(i)];
+                    g.s.camWidth = static_cast<int>(m.width);
+                    g.s.camHeight = static_cast<int>(m.height);
+                    g.s.camFps = static_cast<int>(std::lround(m.fps));
+                    SettingsChanged();
+                    RestartEngine();
+                }
+            }
+            break;
+        case IdCalibrate:
+            Calibrate();
+            break;
+        case IdJoyRescan:
+            g.joy.Rescan();
+            LoadKeys();
+            InvalidateRect(g.set, nullptr, FALSE);
+            break;
+        case IdDevice:
+        case IdModel:
+            if (code == CBN_SELCHANGE) {
+                const int model = static_cast<int>(SendMessageW(Ctl(IdModel), CB_GETCURSEL, 0, 0));
+                if (id == IdModel && !ModelInstalled(model)) {
+                    MessageBoxW(DialogOwner(),
+                                L"This model is not installed yet.\n"
+                                L"The file belongs in the \"models\" folder next to facetrack.exe.",
+                                L"FaceTrack", MB_ICONINFORMATION);
+                    g.loading = true;
+                    SendMessageW(Ctl(IdModel), CB_SETCURSEL, g.s.model, 0);
+                    g.loading = false;
+                    break;
+                }
+                g.s.device = static_cast<int>(SendMessageW(Ctl(IdDevice), CB_GETCURSEL, 0, 0));
+                g.s.model = model;
+                SettingsChanged();
+                RestartEngine();
+            }
+            break;
+    }
+}
+
+LRESULT ControlColors(WPARAM wp) {
+    HDC dc = reinterpret_cast<HDC>(wp);
+    SetTextColor(dc, ui::C.text);
+    SetBkColor(dc, ui::C.control);
+    return reinterpret_cast<LRESULT>(ui::ControlBrush());
+}
+
+LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE:
+            g.set = h;
+            ui::DarkTitleBar(h);
+            CreateSettingsControls();
+            return 0;
+        case WM_PAINT:
+            PaintSettings(h);
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_COMMAND:
+            OnCommand(LOWORD(wp), HIWORD(wp));
+            return 0;
+        case WM_CURVE_CHANGED:
+            SettingsChanged();
+            return 0;
+        case WM_CTLCOLORLISTBOX:
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC:
+            return ControlColors(wp);
+        case WM_CLOSE:
+            ShowWindow(h, SW_HIDE);
+            return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+void CreateSettingsWindow() {
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = SettingsProc;
+    wc.hInstance = g.inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hIcon = g.iconBig;
+    wc.hIconSm = g.iconSmall;
+    wc.lpszClassName = kSettingsClass;
+    RegisterClassExW(&wc);
+    RECT r{0, 0, S(kSetW), S(kSetH)};
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    AdjustWindowRect(&r, style, FALSE);
+    CreateWindowExW(0, kSettingsClass, L"FaceTrack – Settings", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
+                    r.bottom - r.top, g.wnd, nullptr, g.inst, nullptr);
+    ShowPage(kPageAxes);
+}
+
+LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == g.taskbarCreated && g.taskbarCreated) {  // Explorer neu gestartet
+        TrayAdd();
+        return 0;
+    }
+    switch (msg) {
+        case WM_CREATE:
+            g.wnd = h;
+            ui::DarkTitleBar(h);
+            EnsureRegistered();
+            g.joy.Init(h);
+            ui::SetJoystickNamer(JoyName);
+            CreateMainControls();
+            CreateSettingsWindow();
+            LoadControls();
+            FillProfiles();
+            RestartEngine();
+            TrayAdd();
+            SetTimer(h, kTimerRefresh, 33, nullptr);
+            return 0;
+        case WM_PAINT:
+            PaintMain(h);
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_COMMAND:
+            OnCommand(LOWORD(wp), HIWORD(wp));
+            return 0;
+        case WM_DEVICECHANGE:
+            if (wp == DBT_DEVNODES_CHANGED) SetTimer(h, kTimerJoyScan, 1500, nullptr);  // Joystick an-/abgesteckt
+            return TRUE;
+        case WM_APP_TRAY:
+            switch (LOWORD(lp)) {
+                case NIN_SELECT:
+                case NIN_KEYSELECT:
+                case WM_LBUTTONUP:
+                    ShowMainWindow();
+                    break;
+                case WM_CONTEXTMENU:
+                    TrayMenu(GET_X_LPARAM(wp), GET_Y_LPARAM(wp));
+                    break;
+            }
+            return 0;
+        case WM_APP_SHOW:
+            ShowMainWindow();
+            return 0;
+        case WM_APP_QUIT:
+            DestroyWindow(h);
+            return 0;
+        case WM_CLOSE:
+            // Schließen = im Hintergrund weiterlaufen. Beenden über das Tray-Menü.
+            ShowWindow(h, SW_HIDE);
+            if (g.set) ShowWindow(g.set, SW_HIDE);
+            if (!g.s.trayHintShown) {
+                TrayBalloon(L"FaceTrack keeps running",
+                            L"Head tracking continues in the background. Right-click the tray icon to exit.");
+                g.s.trayHintShown = true;
+                SaveAll();
+            }
+            return 0;
+        case WM_TIMER:
+            if (wp == kTimerRefresh) {
+                PollHotkeys();
+                const bool visible = IsWindowVisible(h) && !IsIconic(h);
+                const bool setVisible = g.set && IsWindowVisible(g.set) && !IsIconic(g.set);
+                g.live = g.engine.Snapshot(visible && !g.s.hideCamera);
+                if (g.live.raw.valid && g.live.raw.z > 5) {  // Abstand mitteln (für die Kalibrierung)
+                    g.zAvg = g.zCount == 0 ? g.live.raw.z : g.zAvg + (g.live.raw.z - g.zAvg) * 0.05;
+                    ++g.zCount;
+                }
+                if (visible) {
+                    InvalidateRect(g.preview, nullptr, FALSE);
+                    if (++g.tick % 10 == 0) RefreshStatus();
+                }
+                if (setVisible && g.page == kPageAxes) {
+                    const HeadPose& c = g.live.centered;
+                    const float in[kNumAxes] = {c.yaw, c.pitch, c.roll, c.x, c.y, c.z};
+                    CurveEditorSetLive(g.curve, in[g.axis], c.valid);
+                }
+            } else if (wp == kTimerSave) {
+                KillTimer(h, kTimerSave);
+                SaveAll();
+            } else if (wp == kTimerEdit) {
+                KillTimer(h, kTimerEdit);
+                if (g.pendingEdit) ApplyComboValue(g.pendingEdit, ComboValue(Ctl(g.pendingEdit), false));
+                g.pendingEdit = 0;
+            } else if (wp == kTimerJoyScan) {
+                KillTimer(h, kTimerJoyScan);
+                if (!g.captureBox) {
+                    g.joy.Rescan();
+                    LoadKeys();
+                    if (g.set) InvalidateRect(g.set, nullptr, FALSE);
+                }
+            }
+            return 0;
+        case WM_CTLCOLORLISTBOX:
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC:
+            return ControlColors(wp);
+        case WM_DESTROY:
+            KillTimer(h, kTimerRefresh);
+            TrayRemove();
+            SaveAll();
+            g.engine.Stop();
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// ---------- Konsolen-Modus ----------
+
+void AttachToConsole() {
+    // Ausgabe schon umgeleitet (Datei/Pipe)? Dann direkt dorthin schreiben.
+    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out && out != INVALID_HANDLE_VALUE && GetFileType(out) != FILE_TYPE_UNKNOWN && GetFileType(out) != FILE_TYPE_CHAR) {
+        if (_fileno(stdout) < 0) {  // GUI-Programm: stdout erst an den geerbten Handle binden
+            FILE* f = nullptr;
+            freopen_s(&f, "NUL", "w", stdout);
+            const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(out), _O_TEXT);
+            if (fd >= 0) _dup2(fd, _fileno(stdout));
+        }
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        return;
+    }
+    if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
+        FILE* f = nullptr;
+        freopen_s(&f, "CONOUT$", "w", stdout);
+        freopen_s(&f, "CONOUT$", "w", stderr);
+        SetConsoleOutputCP(CP_UTF8);
+    }
+}
+
+int ArgInt(int argc, wchar_t** argv, const wchar_t* name, int def) {
+    for (int i = 1; i + 1 < argc; ++i)
+        if (wcscmp(argv[i], name) == 0) return _wtoi(argv[i + 1]);
+    return def;
+}
+bool HasFlag(int argc, wchar_t** argv, const wchar_t* name) {
+    for (int i = 1; i < argc; ++i)
+        if (wcscmp(argv[i], name) == 0) return true;
+    return false;
+}
+
+int ConsoleMain(int argc, wchar_t** argv) {
+    AttachToConsole();
+    std::string err;
+    if (HasFlag(argc, argv, L"--register")) {
+        std::wstring prev;
+        if (!RegisterNpClient(ExeDir(), prev, err)) {
+            std::printf("Error: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("FaceTrack is now registered as the TrackIR interface:\n  %s\n", ToUtf8(ReadNpClientPath()).c_str());
+        if (!prev.empty()) std::printf("Previous entry (saved, restored with --unregister):\n  %s\n", ToUtf8(prev).c_str());
+        return 0;
+    }
+    if (HasFlag(argc, argv, L"--unregister")) {
+        std::wstring restored;
+        if (!UnregisterNpClient(restored, err)) {
+            std::printf("Error: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("FaceTrack unregistered. Entry now: %s\n", restored.empty() ? "(empty)" : ToUtf8(restored).c_str());
+        return 0;
+    }
+    // --import-dry <opentrack.ini>: nur zeigen, was der Import übernehmen würde
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (wcscmp(argv[i], L"--import-dry") == 0) {
+            Settings n;
+            std::wstring notes;
+            if (!ImportOpenTrack(argv[i + 1], g.s, Camera::ListDevices(), n, notes, err)) {
+                std::printf("Error: %s\n", err.c_str());
+                return 1;
+            }
+            std::printf("%s", ToUtf8(notes).c_str());
+            for (int a = 0; a < kNumAxes; ++a) {
+                std::printf("  %s points:", ToUtf8(AxisName(a)).c_str());
+                for (const auto& p : n.axis[a].curve.points) std::printf(" (%.1f, %.1f)", p.in, p.out);
+                std::printf("\n");
+            }
+            return 0;
+        }
+    }
+    // --test N  [--model M]  [--steady S]
+    const int secs = ArgInt(argc, argv, L"--test", 5);
+    InitProfiles();
+    g.s.model = ArgInt(argc, argv, L"--model", g.s.model);
+    g.s.steady = ArgInt(argc, argv, L"--steady", g.s.steady);
+    if (!g.engine.Start(g.s, err)) {
+        std::printf("Error: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("Measuring for %d seconds (profile %s, model %d, anti-shake %d):\n", secs, ToUtf8(g.profile).c_str(),
+                g.s.model, g.s.steady);
+    for (int i = 0; i < secs; ++i) {
+        // Unruhe: Schwankung des DCS-Blicks (Yaw / Pitch) innerhalb der Sekunde
+        double sum[2] = {}, sq[2] = {};
+        int n = 0;
+        for (int k = 0; k < 30; ++k) {
+            Sleep(33);
+            const LiveState st = g.engine.Snapshot(false);
+            if (!st.centered.valid) continue;
+            const double v[2] = {st.output[kYaw], st.output[kPitch]};
+            for (int a = 0; a < 2; ++a) {
+                sum[a] += v[a];
+                sq[a] += v[a] * v[a];
+            }
+            ++n;
+        }
+        const LiveState st = g.engine.Snapshot(false);
+        const auto& s = st.stats;
+        std::printf("  fps %4.1f | face %5.1f %% | AI %5.2f ms | CPU %4.2f %% total | game reads %.0f/s", s.fps,
+                    s.foundPct, s.lmMs, s.cpuTotal, s.gameReadsPerSec);
+        if (n > 1) {
+            auto sd = [&](int a) { return std::sqrt((std::max)(0.0, sq[a] / n - (sum[a] / n) * (sum[a] / n))); };
+            std::printf(" | DCS view spread yaw %.2f° pitch %.2f°", sd(0), sd(1));
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+    g.engine.Stop();
+    return 0;
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    g.inst = inst;
+    g.ini = ExeDir() + L"\\settings.ini";
+    g.s.Load(g.ini);
+
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    const bool console = argc > 1;
+    if (console && HasFlag(argc, argv, L"--quit")) {
+        if (HWND other = FindWindowW(kWindowClass, nullptr)) PostMessageW(other, WM_APP_QUIT, 0, 0);
+        LocalFree(argv);
+        return 0;
+    }
+
+    // Nur ein Fenster: läuft FaceTrack schon, dieses nach vorn holen und beenden.
+    HANDLE mutex = nullptr;
+    if (!console) {
+        mutex = CreateMutexW(nullptr, TRUE, kMutexName);
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (HWND other = FindWindowW(kWindowClass, nullptr)) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(other, &pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(other, WM_APP_SHOW, 0, 0);
+            }
+            LocalFree(argv);
+            if (mutex) CloseHandle(mutex);
+            return 0;
+        }
+    }
+
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || FAILED(MFStartup(MF_VERSION))) {
+        MessageBoxW(nullptr, L"Media Foundation could not be started.", L"FaceTrack", MB_ICONERROR);
+        return 1;
+    }
+
+    if (console) {
+        const int rc = ConsoleMain(argc, argv);
+        LocalFree(argv);
+        MFShutdown();
+        return rc;
+    }
+    LocalFree(argv);
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+    InitProfiles();
+    ui::Init(inst);
+    RegisterCurveEditorClass(inst);
+    g.iconBig = ui::AppIcon(GetSystemMetrics(SM_CXICON));
+    g.iconSmall = ui::AppIcon(GetSystemMetrics(SM_CXSMICON));
+    g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = MainProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.hIcon = g.iconBig;
+    wc.hIconSm = g.iconSmall;
+    wc.lpszClassName = kWindowClass;
+    RegisterClassExW(&wc);
+
+    RECT r{0, 0, S(kMainW), S(kMainH)};
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    AdjustWindowRect(&r, style, FALSE);
+    HWND w = CreateWindowW(kWindowClass, L"FaceTrack", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
+                           r.bottom - r.top, nullptr, nullptr, inst, nullptr);
+    ShowWindow(w, show);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        HWND root = GetAncestor(msg.hwnd, GA_ROOT);
+        if (root && IsDialogMessageW(root, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    ui::Shutdown();
+    DestroyIcon(g.iconBig);
+    DestroyIcon(g.iconSmall);
+    MFShutdown();
+    if (mutex) CloseHandle(mutex);
+    return 0;
+}
