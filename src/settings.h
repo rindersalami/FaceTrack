@@ -20,7 +20,18 @@ struct AxisSettings {
     bool invert = false;
     float maxIn = 30;    // größter Eingang im Diagramm (Grad bzw. cm)
     float maxOut = 90;   // größter Ausgang im Diagramm (Grad bzw. cm)
-    Curve curve;
+    Curve curve;         // + Seite (bei linked für beide Seiten)
+    // - Seite (links / unten / ...), nur benutzt, wenn linked == false
+    bool linked = false;  // "Symmetric": Änderung an einer Seite gilt für beide
+    float maxInNeg = 30, maxOutNeg = 90;
+    Curve curveNeg;
+
+    float Map(float x) const { return (!linked && x < 0) ? curveNeg.Map(x) : curve.Map(x); }
+    void MirrorToNeg() {
+        maxInNeg = maxIn;
+        maxOutNeg = maxOut;
+        curveNeg = curve;
+    }
 };
 
 // Taste, Maustaste (vk = VK_MBUTTON / VK_XBUTTON1 / VK_XBUTTON2) oder Joystick-Knopf
@@ -46,6 +57,8 @@ struct Settings {
     // Glättung 0..100 (One-Euro-Filter) und Ruhe beim Stillhalten 0..100 (dynamische Totzone)
     int smoothRot = 50;
     int smoothPos = 50;
+    int reactRot = 50;  // wie schnell große Bewegungen durchkommen (Filter-Beta)
+    int reactPos = 50;
     int steady = 50;
 
     // Anzeige
@@ -68,5 +81,5 @@ struct Settings {
 
 // Regler -> Filterparameter
 double SmoothToMinCutoff(int smooth, bool rotation);
-double FilterBeta(bool rotation);                // wie schnell große Bewegungen durchkommen (fest)
+double FilterBeta(int react, bool rotation);     // wie schnell große Bewegungen durchkommen
 double SteadyToDeadzone(int steady, bool rotation);  // Grad bzw. cm

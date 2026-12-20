@@ -80,6 +80,7 @@ void Settings::ResetAxis(int a) {
     s.curve.points.push_back({s.maxIn * 0.25f, s.maxOut * 0.15f});
     s.curve.points.push_back({s.maxIn * 0.6f, s.maxOut * 0.55f});
     s.curve.points.push_back({s.maxIn, s.maxOut});
+    s.MirrorToNeg();
 }
 
 bool Settings::Load(const std::wstring& f) {
@@ -93,6 +94,8 @@ bool Settings::Load(const std::wstring& f) {
     smoothRot = GetInt(L"Glaettung", L"DrehungGlaettung", smoothRot, f);
     smoothPos = GetInt(L"Glaettung", L"PositionGlaettung", smoothPos, f);
     steady = GetInt(L"Glaettung", L"Ruhe", steady, f);
+    reactRot = GetInt(L"Glaettung", L"DrehungDirekt", reactRot, f);
+    reactPos = GetInt(L"Glaettung", L"PositionDirekt", reactPos, f);
     hideCamera = GetInt(L"Anzeige", L"KameraAusblenden", hideCamera, f) != 0;
     compact = GetInt(L"Anzeige", L"Kompakt", compact, f) != 0;
     trayHintShown = GetInt(L"Anzeige", L"TrayHinweis", trayHintShown, f) != 0;
@@ -107,8 +110,9 @@ bool Settings::Load(const std::wstring& f) {
         s.invert = GetInt(sec.c_str(), L"Umkehren", s.invert, f) != 0;
         s.maxIn = GetFloat(sec.c_str(), L"MaxEingang", s.maxIn, f);
         s.maxOut = GetFloat(sec.c_str(), L"MaxAusgang", s.maxOut, f);
-        const std::wstring pts = GetStr(sec.c_str(), L"Punkte", f);
-        if (!pts.empty()) {
+        auto ReadPoints = [&](const wchar_t* key, Curve& into) {
+            const std::wstring pts = GetStr(sec.c_str(), key, f);
+            if (pts.empty()) return;
             Curve c;
             size_t pos = 0;
             while (pos < pts.size()) {
@@ -120,8 +124,15 @@ bool Settings::Load(const std::wstring& f) {
                 pos = end + 1;
             }
             c.Sort();
-            if (!c.points.empty()) s.curve = c;
-        }
+            if (!c.points.empty()) into = c;
+        };
+        ReadPoints(L"Punkte", s.curve);
+        // - Seite: ohne eigene Angaben wie die + Seite
+        s.MirrorToNeg();
+        s.linked = GetInt(sec.c_str(), L"Getrennt", 1, f) == 0;
+        s.maxInNeg = GetFloat(sec.c_str(), L"MaxEingangMinus", s.maxInNeg, f);
+        s.maxOutNeg = GetFloat(sec.c_str(), L"MaxAusgangMinus", s.maxOutNeg, f);
+        ReadPoints(L"PunkteMinus", s.curveNeg);
     }
     return true;
 }
@@ -136,6 +147,8 @@ bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Glaettung", L"DrehungGlaettung", smoothRot, f);
     PutInt(L"Glaettung", L"PositionGlaettung", smoothPos, f);
     PutInt(L"Glaettung", L"Ruhe", steady, f);
+    PutInt(L"Glaettung", L"DrehungDirekt", reactRot, f);
+    PutInt(L"Glaettung", L"PositionDirekt", reactPos, f);
     PutInt(L"Anzeige", L"KameraAusblenden", hideCamera ? 1 : 0, f);
     PutInt(L"Anzeige", L"Kompakt", compact ? 1 : 0, f);
     PutInt(L"Anzeige", L"TrayHinweis", trayHintShown ? 1 : 0, f);
@@ -150,13 +163,20 @@ bool Settings::Save(const std::wstring& f) const {
         PutInt(sec.c_str(), L"Umkehren", s.invert ? 1 : 0, f);
         PutFloat(sec.c_str(), L"MaxEingang", s.maxIn, f);
         PutFloat(sec.c_str(), L"MaxAusgang", s.maxOut, f);
-        std::wstring pts;
-        for (const auto& p : s.curve.points) {
-            wchar_t b[64];
-            swprintf_s(b, L"%.2f:%.2f;", p.in, p.out);
-            pts += b;
-        }
-        WritePrivateProfileStringW(sec.c_str(), L"Punkte", pts.c_str(), f.c_str());
+        auto WritePoints = [&](const wchar_t* key, const Curve& c) {
+            std::wstring pts;
+            for (const auto& p : c.points) {
+                wchar_t b[64];
+                swprintf_s(b, L"%.2f:%.2f;", p.in, p.out);
+                pts += b;
+            }
+            WritePrivateProfileStringW(sec.c_str(), key, pts.c_str(), f.c_str());
+        };
+        WritePoints(L"Punkte", s.curve);
+        PutInt(sec.c_str(), L"Getrennt", s.linked ? 0 : 1, f);
+        PutFloat(sec.c_str(), L"MaxEingangMinus", s.maxInNeg, f);
+        PutFloat(sec.c_str(), L"MaxAusgangMinus", s.maxOutNeg, f);
+        WritePoints(L"PunkteMinus", s.curveNeg);
     }
     return true;
 }
@@ -170,10 +190,14 @@ double SmoothToMinCutoff(int smooth, bool rotation) {
 }
 
 // Fest: schnelle Bewegungen kommen sofort durch (wie früher "Reaktion" ~60)
-double FilterBeta(bool rotation) { return rotation ? 0.055 : 0.083; }
+// Reaktion 0..100: 50 = Standard, rechts kommen schnelle Bewegungen direkter durch (x4), links ruhiger (x1/4)
+double FilterBeta(int react, bool rotation) {
+    const double r = (react < 0 ? 0 : (react > 100 ? 100 : react)) / 100.0;
+    return (rotation ? 0.055 : 0.083) * std::pow(2.0, (r - 0.5) * 4.0);
+}
 
 // Ruhe 0..100 -> Größe der weichen Totzone beim Stillhalten
 double SteadyToDeadzone(int steady, bool rotation) {
     const double t = (steady < 0 ? 0 : (steady > 100 ? 100 : steady)) / 100.0;
-    return t * (rotation ? 1.2 : 0.8);  // Grad bzw. cm
+    return t * (rotation ? 2.0 : 1.2);  // Grad bzw. cm
 }

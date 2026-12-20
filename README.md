@@ -7,11 +7,12 @@ FaceTrack tracks your face with any webcam and DCS sees it as a TrackIR device.
 
 - Face tracking on the CPU (OpenSeeFace models via ONNX Runtime), 4 model sizes
 - Built-in TrackIR interface (own `NPClient64.dll`), registers itself in DCS on start
-- 250 Hz smooth output, adaptive smoothing and anti-shake dead zone when still
-- Response curves per axis (yaw, pitch, roll, X, Y, Z), invert, limits
+- 250 Hz smooth output, landmark pre-filter, adaptive smoothing with reaction control and anti-shake when still
+- Response curves per axis (yaw, pitch, roll, X, Y, Z), separately for the - and + side or symmetric, invert, limits
 - Hotkeys for keyboard, mouse buttons and joystick / HOTAS – also while DCS is in the foreground
 - Camera resolution / frame rate selection and field-of-view calibration
-- Profiles in `Documents\FaceTrack`, import of OpenTrack `.ini` profiles
+- Start / stop tracking by button, hotkey or tray menu
+- Profiles in `Documents\FaceTrack`
 - Tray icon, single instance, installer with uninstaller
 
 ## Install

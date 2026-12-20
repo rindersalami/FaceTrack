@@ -329,6 +329,7 @@ bool ImportOpenTrack(const std::wstring& path, const Settings& base, const std::
             ax.curve.SetLinear(ax.maxIn, ax.maxOut);
             how = L"linear";
         }
+        ax.MirrorToNeg();
         n += L"  " + std::wstring(AxisName(a)) + L": " + Num(ax.maxIn) + L" \u2192 " + Num(ax.maxOut) +
              (rot ? L"°" : L" cm") + L", " + how + (ax.invert ? L", inverted" : L"") + L"\n";
     }

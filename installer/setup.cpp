@@ -25,12 +25,12 @@ constexpr wchar_t kNpKey[] = L"Software\\NaturalPoint\\NATURALPOINT\\NPClient Lo
 constexpr wchar_t kNpBackup[] = L"FaceTrackPreviousPath";
 constexpr wchar_t kAppClass[] = L"FaceTrackMain";
 constexpr UINT kAppQuit = WM_APP + 3;  // wie in app_main.cpp
-constexpr wchar_t kVersion[] = L"1.0";
+constexpr wchar_t kVersion[] = L"1.1.0";
 
 constexpr UINT WM_SETUP_PROGRESS = WM_APP + 10;
 constexpr UINT WM_SETUP_DONE = WM_APP + 11;
 
-enum { IdPath = 100, IdBrowse, IdDesktop, IdLaunch, IdInstall, IdCancel };
+enum { IdPath = 100, IdBrowse, IdDesktop, IdLaunch, IdInstall, IdCancel, IdUninstall };
 
 struct Entry {
     int id = 0;
@@ -352,7 +352,7 @@ std::wstring Install(const Options& o, HWND progressTo) {
 
 // ---------- Deinstallieren ----------
 
-int Uninstall(const std::wstring& dir, const std::wstring& launcher) {
+int Uninstall(const std::wstring& dir, const std::wstring& launcher, bool selfDelete = true) {
     // Warten, bis die gestartete uninstall.exe beendet ist
     const std::wstring msgTitle = L"FaceTrack Uninstall";
     if (MessageBoxW(nullptr, L"Remove FaceTrack from this computer?", msgTitle.c_str(), MB_YESNO | MB_ICONQUESTION) != IDYES)
@@ -400,6 +400,7 @@ int Uninstall(const std::wstring& dir, const std::wstring& launcher) {
     }
     MessageBoxW(nullptr, msg.c_str(), msgTitle.c_str(), failed.empty() ? MB_ICONINFORMATION : MB_ICONWARNING);
 
+    if (!selfDelete) return 0;
     // Diese temporäre Kopie löscht sich nach dem Beenden selbst
     std::wstring cmd = L"cmd.exe /c ping -n 3 127.0.0.1 >nul & del /f /q \"" + SelfPath() + L"\"";
     STARTUPINFOW si{sizeof(si)};
@@ -415,7 +416,7 @@ int Uninstall(const std::wstring& dir, const std::wstring& launcher) {
 
 struct State {
     HWND wnd = nullptr, path = nullptr, desktop = nullptr, launch = nullptr, install = nullptr, cancel = nullptr,
-         browse = nullptr;
+         browse = nullptr, uninstall = nullptr;
     int progress = -1;  // -1 = noch nicht gestartet
     bool busy = false, done = false, update = false;
     std::wstring status;
@@ -540,6 +541,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             ui::ToggleSet(s.desktop, true);
             ui::ToggleSet(s.launch, true);
             s.cancel = ui::Button(h, IdCancel, L"Cancel", 350, 364, 110, 36);
+            if (s.update) s.uninstall = ui::Button(h, IdUninstall, L"Uninstall", 20, 364, 120, 36);
             s.install = ui::Button(h, IdInstall, s.update ? L"Update" : L"Install", 470, 364, 110, 36, ui::kPrimary);
             return 0;
         }
@@ -551,6 +553,29 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             switch (LOWORD(wp)) {
                 case IdBrowse: Browse(); break;
                 case IdCancel: DestroyWindow(h); break;
+                case IdUninstall: {
+                    if (s.busy) break;
+                    const std::wstring dir = RegRead(HKEY_CURRENT_USER, kUninstKey, L"InstallLocation");
+                    const std::wstring un = dir + L"\\uninstall.exe";
+                    ShowWindow(h, SW_HIDE);
+                    if (Exists(un)) {
+                        // Normaler Weg: die installierte uninstall.exe (kopiert sich nach %TEMP%)
+                        SHELLEXECUTEINFOW ei{sizeof(ei)};
+                        ei.fMask = SEE_MASK_NOCLOSEPROCESS;
+                        ei.lpFile = un.c_str();
+                        ei.lpParameters = L"--uninstall";
+                        ei.lpDirectory = dir.c_str();
+                        ei.nShow = SW_SHOWNORMAL;
+                        if (ShellExecuteExW(&ei) && ei.hProcess) {
+                            WaitForSingleObject(ei.hProcess, 5000);
+                            CloseHandle(ei.hProcess);
+                        }
+                    } else {
+                        Uninstall(dir, un, false);  // uninstall.exe fehlt: direkt hier entfernen
+                    }
+                    DestroyWindow(h);
+                    break;
+                }
                 case IdInstall:
                     if (s.done) {
                         DestroyWindow(h);
@@ -653,7 +678,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     } else if (int j = arg(L"--uninstall-run"); j && j + 2 < argc) {
         // temporäre Kopie: argv = Installationsordner, gestartete uninstall.exe
         rc = Uninstall(argv[j + 1], argv[j + 2]);
-    } else if (arg(L"--uninstall")) {
+    } else if (arg(L"--uninstall") || (argc <= 1 && _wcsicmp(SelfPath().substr(SelfPath().find_last_of(L"\\/") + 1).c_str(), L"uninstall.exe") == 0)) {
         // Aus %TEMP% weiterlaufen, damit uninstall.exe selbst gelöscht werden kann
         const std::wstring self = SelfPath(), dir = Parent(self);
         wchar_t tmp[MAX_PATH];

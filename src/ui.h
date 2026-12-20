@@ -32,10 +32,11 @@ struct Palette {
 extern const Palette C;
 
 // Abstände und Formen (in 96-dpi-Pixeln, mit S() skalieren)
-constexpr int kRadiusCard = 16;     // Karten
-constexpr int kRadiusControl = 10;  // Knöpfe, Eingaben
-constexpr int kRadiusTile = 12;     // Kacheln in Karten
-constexpr int kPadCard = 16;        // Innenabstand der Karten
+// Kompakt und flach (wie ein Werkzeug, nicht wie eine Webseite)
+constexpr int kRadiusCard = 5;      // Karten
+constexpr int kRadiusControl = 3;   // Knöpfe, Eingaben
+constexpr int kRadiusTile = 4;      // Kacheln in Karten
+constexpr int kPadCard = 12;        // Innenabstand der Karten
 constexpr int kAnimMs = 160;        // Hover / Klick / Schalter, ease-out
 
 extern HFONT fText, fSmall, fBold, fTitle, fValue, fCaption;
@@ -50,11 +51,15 @@ void FillRound(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border
 void FillRoundAlpha(HDC dc, const RECT& r, int radius, COLORREF fill, BYTE alpha);
 void StrokeRound(HDC dc, const RECT& r, int radius, COLORREF col, float width);
 COLORREF Mix(COLORREF a, COLORREF b, float t);  // t = 0 -> a, 1 -> b
+// Stil um 2010: senkrechter Verlauf mit Kontur, Reiter (nur oben rund), Gruppenfeld mit Kopfband
+void FillGradient(HDC dc, const RECT& r, int radius, COLORREF top, COLORREF bottom, COLORREF border);
+void FillTopRound(HDC dc, const RECT& r, int radius, COLORREF top, COLORREF bottom, COLORREF border);
+void Panel(HDC dc, const RECT& r, const wchar_t* title);
 void Text(HDC dc, const std::wstring& s, RECT r, HFONT f, COLORREF c, UINT fmt);
 void Dot(HDC dc, int cx, int cy, int r, COLORREF c);
 
 // Knöpfe
-enum ButtonKind { kNormal, kPrimary, kSegment };
+enum ButtonKind { kNormal, kPrimary, kSegment, kTab };  // kTab = Reiter mit Unterstrich
 HWND Button(HWND parent, int id, const wchar_t* text, int x, int y, int w, int h, ButtonKind kind = kNormal);
 void ButtonSetSelected(HWND b, bool selected);
 void ButtonSetText(HWND b, const std::wstring& text);

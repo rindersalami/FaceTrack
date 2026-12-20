@@ -14,6 +14,7 @@ void RegisterCurveEditorClass(HINSTANCE inst);
 HWND CreateCurveEditor(HWND parent, int id, int x, int y, int w, int h);
 
 // Achse, die angezeigt/bearbeitet wird (Zeiger bleibt gültig, solange das Fenster lebt)
-void CurveEditorSetAxis(HWND editor, AxisSettings* axis, bool rotation);
+// negativeSide: bearbeitet die - Seite (curveNeg, maxInNeg, maxOutNeg), gespiegelt gezeichnet
+void CurveEditorSetAxis(HWND editor, AxisSettings* axis, bool rotation, bool negativeSide = false);
 // Live-Eingang (Grad/cm) für den roten Punkt; valid == false blendet ihn aus
 void CurveEditorSetLive(HWND editor, float input, bool valid);

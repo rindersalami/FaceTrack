@@ -18,22 +18,23 @@ using std::min;
 namespace ui {
 
 // Warm, ruhig, gut lesbar. Ränder = 8 % Weiß über der Kartenfläche (vorgemischt).
+// Dunkles Grau wie Programme um 2010, Orange als glänzender Akzent
 const Palette C = {
-    RGB(17, 19, 23),     // bg           #111317
-    RGB(24, 27, 32),     // card         #181B20
-    RGB(43, 46, 51),     // border       8 % Weiß über card
-    RGB(32, 36, 44),     // control      #20242C
-    RGB(45, 49, 57),     // hover        control + 6 % Weiß
-    RGB(242, 244, 248),  // text         #F2F4F8
-    RGB(164, 172, 186),  // dim          #A4ACBA  (7,4 : 1 auf card)
-    RGB(242, 135, 108),  // accent       #F2876C  gedämpfte Koralle
-    RGB(245, 156, 133),  // accentHover  #F59C85
-    RGB(111, 211, 168),  // good         Salbei-Mint
-    RGB(239, 193, 107),  // warn         warmes Gelb
-    RGB(240, 127, 134),  // bad          weiches Rot
-    RGB(13, 15, 18),     // preview      #0D0F12
-    RGB(17, 19, 23),     // onAccent     dunkle Schrift auf Koralle (7,5 : 1)
-    RGB(255, 208, 194),  // focus        heller Koralle-Ring, sichtbar auf allen Flächen
+    RGB(30, 31, 34),     // bg
+    RGB(44, 45, 49),     // card (Gruppenfelder)
+    RGB(16, 16, 18),     // border (dunkle Kontur)
+    RGB(56, 57, 62),     // control
+    RGB(68, 69, 75),     // hover
+    RGB(232, 232, 234),  // text
+    RGB(160, 161, 168),  // dim
+    RGB(236, 124, 62),   // accent (Orange)
+    RGB(250, 150, 90),   // accentHover
+    RGB(126, 206, 92),   // good (Grün)
+    RGB(232, 192, 78),   // warn
+    RGB(224, 92, 92),    // bad
+    RGB(14, 14, 16),     // preview
+    RGB(255, 255, 255),  // onAccent
+    RGB(255, 196, 120),  // focus
 };
 
 HFONT fText = nullptr, fSmall = nullptr, fBold = nullptr, fTitle = nullptr, fValue = nullptr, fCaption = nullptr;
@@ -190,92 +191,142 @@ bool FontExists(const wchar_t* face) {
     return found;
 }
 
-// ---------- Zeichnen der Elemente ----------
+// ---------- Zeichnen der Elemente (Stil um 2010: Verläufe, Glanzkante, dunkle Kontur) ----------
 
 void FocusRing(HDC dc, RECT r, int radius, const Ctl& c) {
     if (c.foc <= 0.01f) return;
-    const float w = S(2) * 1.0f;
-    r.left += 1;
-    r.top += 1;
-    r.right -= 1;
-    r.bottom -= 1;
-    StrokeRound(dc, r, radius, Mix(C.card, C.focus, c.foc), w);
+    InflateRect(&r, -2, -2);
+    StrokeRound(dc, r, radius, Mix(C.card, C.focus, c.foc), 1.0f);
 }
 
-void PaintButton(HDC dc, const RECT& rc, const Ctl& c) {
+// Schrift mit dunklem Schatten 1 px darunter (typisch für 2010)
+void ShadowText(HDC dc, const std::wstring& s, RECT r, HFONT f, COLORREF c, UINT fmt, COLORREF shadow) {
+    RECT sr = r;
+    OffsetRect(&sr, 0, 1);
+    Text(dc, s, sr, f, shadow, fmt);
+    Text(dc, s, r, f, c, fmt);
+}
+
+// Knopf-Körper: Kontur, Verlauf, helle Kante oben
+void Bevel(HDC dc, const RECT& rc, int radius, COLORREF top, COLORREF bottom, COLORREF outline, BYTE gloss) {
+    FillGradient(dc, rc, radius, top, bottom, outline);
+    if (gloss) {
+        RECT hl{rc.left + radius / 2 + 1, rc.top + 1, rc.right - radius / 2 - 1, rc.top + 2};
+        FillRoundAlpha(dc, hl, 0, RGB(255, 255, 255), gloss);
+    }
+}
+
+void PaintTab(HDC dc, const RECT& rc, const Ctl& c, bool onPanel) {
+    // Erhabener Reiter, der gewählte geht nahtlos in die Fläche darunter über
+    HBRUSH bg = CreateSolidBrush(onPanel ? C.card : C.bg);
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+    RECT r = rc;
+    if (!c.selected) r.top += S(3);
+    const COLORREF top = c.selected ? RGB(66, 67, 72) : Mix(RGB(52, 53, 58), RGB(62, 63, 68), c.hov);
+    const COLORREF bot = c.selected ? C.card : Mix(RGB(40, 41, 45), RGB(48, 49, 53), c.hov);
+    FillTopRound(dc, r, S(4), top, bot, RGB(16, 16, 18));
+    if (c.selected) {  // untere Kante offen lassen
+        RECT open{r.left + 1, r.bottom - 1, r.right - 1, r.bottom + 1};
+        HBRUSH cb = CreateSolidBrush(C.card);
+        FillRect(dc, &open, cb);
+        DeleteObject(cb);
+    }
+    RECT hl{r.left + S(3), r.top + 1, r.right - S(3), r.top + 2};
+    FillRoundAlpha(dc, hl, 0, RGB(255, 255, 255), c.selected ? 40 : 18);
+    ShadowText(dc, c.text, r, c.selected ? fBold : fText, c.selected ? C.text : Mix(C.dim, C.text, c.hov),
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE, RGB(10, 10, 12));
+    FocusRing(dc, r, S(3), c);
+}
+
+void PaintButton(HDC dc, const RECT& rc, const Ctl& c, bool onPanel) {
+    if (c.bkind == kTab) {
+        PaintTab(dc, rc, c, onPanel);
+        return;
+    }
     const bool strong = c.bkind == kPrimary || (c.bkind == kSegment && c.selected);
-    COLORREF fill, txt;
-    COLORREF border;
+    COLORREF top, bot, outline, txt;
     if (strong) {
-        fill = Mix(C.accent, C.accentHover, c.hov);
-        fill = Mix(fill, RGB(120, 60, 46), 0.18f * c.prs);
-        border = fill;
-        txt = C.onAccent;
-    } else if (c.bkind == kSegment) {
-        // Seitennavigation: ruhig, ohne Rand, nur beim Überfahren eine Fläche
-        fill = Mix(C.card, C.control, c.hov);
-        fill = Mix(fill, C.bg, 0.5f * c.prs);
-        border = fill;
-        txt = Mix(C.dim, C.text, c.hov);
+        top = Mix(RGB(250, 158, 98), RGB(255, 178, 122), c.hov);
+        bot = Mix(RGB(214, 100, 44), RGB(228, 116, 58), c.hov);
+        outline = RGB(110, 46, 18);
+        txt = RGB(255, 255, 255);
     } else {
-        fill = Mix(C.control, C.hover, c.hov);
-        fill = Mix(fill, C.bg, 0.45f * c.prs);
-        border = Mix(C.border, C.hover, c.hov);
+        top = Mix(RGB(84, 85, 91), RGB(100, 101, 108), c.hov);
+        bot = Mix(RGB(54, 55, 60), RGB(64, 65, 71), c.hov);
+        outline = RGB(16, 16, 18);
         txt = C.text;
     }
-    FillRound(dc, rc, S(kRadiusControl), fill, border);
-    Text(dc, c.text, rc, strong ? fBold : fText, txt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (c.prs > 0.01f) {  // gedrückt: Verlauf kippt (sieht eingedrückt aus)
+        const COLORREF t2 = Mix(top, bot, c.prs), b2 = Mix(bot, top, c.prs);
+        top = Mix(t2, RGB(0, 0, 0), 0.15f * c.prs);
+        bot = b2;
+    }
+    Bevel(dc, rc, S(kRadiusControl), top, bot, outline, static_cast<BYTE>(strong ? 90 : 38));
+    RECT tr = rc;
+    if (c.prs > 0.5f) OffsetRect(&tr, 0, 1);
+    ShadowText(dc, c.text, tr, strong ? fBold : fText, txt, DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+               strong ? RGB(120, 50, 20) : RGB(12, 12, 14));
     FocusRing(dc, rc, S(kRadiusControl), c);
 }
 
 void PaintToggle(HDC dc, const RECT& rc, const Ctl& c) {
-    const int sw = S(38), sh = S(22);
+    // Vertieftes Kästchen mit Haken
+    const int bs = S(15);
     const int x0 = S(3);
-    const int y = (rc.bottom - sh) / 2;
-    RECT pill{x0, y, x0 + sw, y + sh};
-    const COLORREF off = Mix(C.control, C.hover, c.hov);
-    const COLORREF on = Mix(C.accent, C.accentHover, c.hov);
-    const COLORREF track = Mix(off, on, c.onT);
-    FillRound(dc, pill, sh / 2, track, Mix(Mix(C.border, C.hover, c.hov), on, c.onT));
-    const float kr = sh / 2.0f - S(3);
-    const float kx = x0 + sh / 2.0f + (sw - sh) * c.onT;
-    DotF(dc, kx, y + sh / 2.0f, kr, Mix(C.dim, C.text, (std::max)(c.onT, c.hov * 0.5f)));
-    if (c.foc > 0.01f) {
-        RECT fr{pill.left - S(2), pill.top - S(2), pill.right + S(2), pill.bottom + S(2)};
-        StrokeRound(dc, fr, (fr.bottom - fr.top) / 2, Mix(C.card, C.focus, c.foc), S(2) * 1.0f);
+    const int y = (rc.bottom - bs) / 2;
+    RECT box{x0, y, x0 + bs, y + bs};
+    FillGradient(dc, box, S(2), Mix(RGB(26, 26, 29), RGB(34, 34, 38), c.hov), Mix(RGB(46, 46, 51), RGB(58, 58, 64), c.hov),
+                 Mix(RGB(14, 14, 16), C.accent, 0.5f * c.hov));
+    if (c.onT > 0.01f) {
+        EnsureGdiplus();
+        Gdiplus::Graphics g(dc);
+        Prepare(g);
+        Gdiplus::Pen pen(GColor(C.accentHover, static_cast<BYTE>(255 * c.onT)), S(2) * 1.0f);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        const float bx = static_cast<float>(box.left), by = static_cast<float>(box.top), s = static_cast<float>(bs);
+        Gdiplus::PointF pts[3] = {{bx + s * 0.22f, by + s * 0.52f}, {bx + s * 0.43f, by + s * 0.74f}, {bx + s * 0.80f, by + s * 0.26f}};
+        g.DrawLines(&pen, pts, 3);
     }
-    RECT t{x0 + sw + S(10), 0, rc.right, rc.bottom};
-    Text(dc, c.text, t, fText, C.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (c.foc > 0.01f) {
+        RECT fr{box.left - S(2), box.top - S(2), box.right + S(2), box.bottom + S(2)};
+        StrokeRound(dc, fr, S(3), Mix(C.card, C.focus, c.foc), 1.0f);
+    }
+    RECT t{x0 + bs + S(8), 0, rc.right, rc.bottom};
+    ShadowText(dc, c.text, t, fText, C.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE, RGB(12, 12, 14));
 }
 
 RECT SliderTrack(const RECT& rc) {
     const int valueW = S(34);
-    return {S(13), rc.bottom / 2 - S(2), rc.right - valueW - S(10), rc.bottom / 2 + S(2)};
+    return {S(13), rc.bottom / 2 - S(3), rc.right - valueW - S(10), rc.bottom / 2 + S(3)};
 }
 
 void PaintSlider(HDC dc, const RECT& rc, const Ctl& c) {
     const RECT tr = SliderTrack(rc);
-    FillRound(dc, tr, S(2), C.control, C.control);
+    // vertiefte Rinne mit heller Unterkante
+    RECT under{tr.left, tr.top + 1, tr.right, tr.bottom + 1};
+    FillRound(dc, under, S(3), RGB(70, 71, 76), RGB(70, 71, 76));
+    FillGradient(dc, tr, S(3), RGB(16, 16, 18), RGB(30, 30, 33), RGB(12, 12, 14));
     const int x = tr.left + (tr.right - tr.left) * c.value / 100;
-    RECT fill{tr.left, tr.top, x, tr.bottom};
-    if (x > tr.left + S(2)) FillRound(dc, fill, S(2), C.accent, C.accent);
+    RECT fill{tr.left + 1, tr.top + 1, x, tr.bottom - 1};
+    if (x > tr.left + S(3)) FillGradient(dc, fill, S(2), RGB(255, 170, 110), RGB(210, 96, 40), RGB(210, 96, 40));
+    // gewölbter Griff
+    const int r = S(8);
     const float cy = rc.bottom / 2.0f;
-    const float r = S(8) + S(2) * c.hov;
-    if (c.hov > 0.01f) DotF(dc, static_cast<float>(x), cy, r + S(4) * c.hov, Mix(C.card, C.accent, 0.18f * c.hov));
-    DotF(dc, static_cast<float>(x), cy, r, Mix(C.text, RGB(255, 255, 255), c.hov));
-    if (c.foc > 0.01f) RingF(dc, static_cast<float>(x), cy, r + S(3), Mix(C.card, C.focus, c.foc), S(2) * 1.0f);
+    RECT knob{x - r, static_cast<int>(cy) - r, x + r + 1, static_cast<int>(cy) + r + 1};
+    FillGradient(dc, knob, r, Mix(RGB(200, 201, 206), RGB(232, 233, 238), c.hov), Mix(RGB(110, 111, 118), RGB(140, 141, 148), c.hov),
+                 RGB(14, 14, 16));
+    if (c.foc > 0.01f) RingF(dc, static_cast<float>(x), cy, static_cast<float>(r + S(3)), Mix(C.card, C.focus, c.foc), 1.0f);
     RECT v{tr.right + S(8), 0, rc.right, rc.bottom};
-    Text(dc, std::to_wstring(c.value), v, fBold, C.text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    ShadowText(dc, std::to_wstring(c.value), v, fBold, C.text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, RGB(12, 12, 14));
 }
 
 void PaintKey(HDC dc, const RECT& rc, const Ctl& c) {
-    const COLORREF fill = Mix(C.control, C.hover, c.hov);
-    FillRound(dc, rc, S(kRadiusControl), fill, c.capturing ? fill : Mix(C.border, C.hover, c.hov));
-    if (c.capturing) {
-        RECT r = rc;
-        InflateRect(&r, -1, -1);
-        StrokeRound(dc, r, S(kRadiusControl), C.accent, S(2) * 1.0f);
-    }
+    // vertieftes Eingabefeld
+    FillGradient(dc, rc, S(kRadiusControl), Mix(RGB(22, 22, 25), RGB(28, 28, 31), c.hov), Mix(RGB(36, 36, 40), RGB(44, 44, 48), c.hov),
+                 c.capturing ? C.accent : RGB(14, 14, 16));
+    RECT lo{rc.left + 2, rc.bottom, rc.right - 2, rc.bottom + 1};
     std::wstring t;
     COLORREF col;
     HFONT f = fBold;
@@ -292,12 +343,11 @@ void PaintKey(HDC dc, const RECT& rc, const Ctl& c) {
         f = fText;
     }
     RECT tr = rc;
-    tr.left += S(14);
-    tr.right -= S(10);
+    tr.left += S(10);
+    tr.right -= S(8);
     Text(dc, t, tr, f, col, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (!c.capturing) FocusRing(dc, rc, S(kRadiusControl), c);
 }
-
 void Paint(HWND h) {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(h, &ps);
@@ -312,7 +362,15 @@ void Paint(HWND h) {
     SetBkMode(mem, TRANSPARENT);
     if (const Ctl* c = Get(h)) {
         switch (c->kind) {
-            case kButton: PaintButton(mem, rc, *c); break;
+            case kButton: {
+                // Reiter tiefer im Fenster liegen auf einem Gruppenfeld (z. B. Achsen), sonst auf dem Hintergrund
+                RECT wr;
+                GetWindowRect(h, &wr);
+                POINT tl{wr.left, wr.top};
+                ScreenToClient(GetParent(h), &tl);
+                PaintButton(mem, rc, *c, tl.y > S(60));
+                break;
+            }
             case kToggle: PaintToggle(mem, rc, *c); break;
             case kSlider: PaintSlider(mem, rc, *c); break;
             case kKey: PaintKey(mem, rc, *c); break;
@@ -550,16 +608,17 @@ COLORREF Mix(COLORREF a, COLORREF b, float t) {
 void Init(HINSTANCE inst) {
     g_dpi = GetDpiForSystem();
     EnsureGdiplus();
-    const wchar_t* face = FontExists(L"Segoe UI Variable Text") ? L"Segoe UI Variable Text" : L"Segoe UI";
-    const wchar_t* display = FontExists(L"Segoe UI Variable Display") ? L"Segoe UI Variable Display" : L"Segoe UI";
+    // Klassisches Segoe UI (Windows 7), nicht die neue "Variable"-Schrift
+    const wchar_t* face = L"Segoe UI";
+    const wchar_t* display = L"Segoe UI";
     // Klare Stufen: 24 Titel / 21 Kennzahl / 15 Abschnitt / 14 Text / 12 Hinweis.
     // Segoe UI hat gleich breite Ziffern (wie tabular-nums): Kennzahlen springen nicht.
-    fText = MakeFont(face, 14, FW_NORMAL);
+    fText = MakeFont(face, 13, FW_NORMAL);
     fSmall = MakeFont(face, 12, FW_NORMAL);
-    fBold = MakeFont(face, 14, FW_SEMIBOLD);
-    fTitle = MakeFont(display, 24, FW_SEMIBOLD);
-    fValue = MakeFont(display, 21, FW_SEMIBOLD);
-    fCaption = MakeFont(display, 15, FW_SEMIBOLD);
+    fBold = MakeFont(face, 13, FW_SEMIBOLD);
+    fTitle = MakeFont(display, 22, FW_BOLD);
+    fValue = MakeFont(display, 19, FW_BOLD);
+    fCaption = MakeFont(display, 13, FW_BOLD);
     g_controlBrush = CreateSolidBrush(C.control);
 
     // Dunkle Darstellung für Auswahllisten (Windows 10 1809+; ohne Wirkung auf älteren Systemen)
@@ -614,6 +673,73 @@ void FillRoundAlpha(HDC dc, const RECT& r, int radius, COLORREF fill, BYTE alpha
               static_cast<float>(r.bottom - r.top), static_cast<float>(radius));
     Gdiplus::SolidBrush b(GColor(fill, alpha));
     g.FillPath(&b, &p);
+}
+
+void FillGradient(HDC dc, const RECT& r, int radius, COLORREF top, COLORREF bottom, COLORREF border) {
+    EnsureGdiplus();
+    Gdiplus::Graphics g(dc);
+    Prepare(g);
+    const float x = static_cast<float>(r.left), y = static_cast<float>(r.top);
+    const float w = static_cast<float>(r.right - r.left), h = static_cast<float>(r.bottom - r.top);
+    Gdiplus::GraphicsPath p;
+    RoundPath(p, x, y, w, h, static_cast<float>(radius));
+    Gdiplus::LinearGradientBrush b(Gdiplus::PointF(0, y - 0.5f), Gdiplus::PointF(0, y + h + 0.5f), GColor(top), GColor(bottom));
+    g.FillPath(&b, &p);
+    Gdiplus::GraphicsPath pb;
+    RoundPath(pb, x + 0.5f, y + 0.5f, w - 1, h - 1, radius - 0.5f);
+    Gdiplus::Pen pen(GColor(border), 1.0f);
+    g.DrawPath(&pen, &pb);
+}
+
+void FillTopRound(HDC dc, const RECT& r, int radius, COLORREF top, COLORREF bottom, COLORREF border) {
+    EnsureGdiplus();
+    Gdiplus::Graphics g(dc);
+    Prepare(g);
+    const float x = static_cast<float>(r.left) + 0.5f, y = static_cast<float>(r.top) + 0.5f;
+    const float w = static_cast<float>(r.right - r.left) - 1, h = static_cast<float>(r.bottom - r.top);
+    const float d = 2.0f * radius;
+    Gdiplus::GraphicsPath p;
+    p.AddLine(x, y + h, x, y + radius);
+    p.AddArc(x, y, d, d, 180, 90);
+    p.AddArc(x + w - d, y, d, d, 270, 90);
+    p.AddLine(x + w, y + radius, x + w, y + h);
+    Gdiplus::LinearGradientBrush b(Gdiplus::PointF(0, y - 0.5f), Gdiplus::PointF(0, y + h + 0.5f), GColor(top), GColor(bottom));
+    g.FillPath(&b, &p);
+    Gdiplus::Pen pen(GColor(border), 1.0f);
+    g.DrawPath(&pen, &p);
+}
+
+void Panel(HDC dc, const RECT& r, const wchar_t* title) {
+    // Gruppenfeld: dunkle Kontur, Fläche, bei Titel ein Kopfband mit Verlauf
+    FillGradient(dc, r, S(kRadiusCard), C.card, C.card, C.border);  // einfarbig, damit Elemente nahtlos sitzen
+    RECT hl{r.left + S(4), r.top + 1, r.right - S(4), r.top + 2};
+    FillRoundAlpha(dc, hl, 0, RGB(255, 255, 255), 22);
+    if (title && *title) {
+        RECT band{r.left + 1, r.top + 1, r.right - 1, r.top + S(30)};
+        EnsureGdiplus();
+        {
+            Gdiplus::Graphics g(dc);
+            Prepare(g);
+            Gdiplus::GraphicsPath p;
+            const float bx = static_cast<float>(band.left), by = static_cast<float>(band.top);
+            const float bw = static_cast<float>(band.right - band.left), bh = static_cast<float>(band.bottom - band.top);
+            const float rad = static_cast<float>(S(kRadiusCard) - 1), d = 2 * rad;
+            p.AddLine(bx, by + bh, bx, by + rad);
+            p.AddArc(bx, by, d, d, 180, 90);
+            p.AddArc(bx + bw - d, by, d, d, 270, 90);
+            p.AddLine(bx + bw, by + rad, bx + bw, by + bh);
+            p.CloseFigure();
+            Gdiplus::LinearGradientBrush b(Gdiplus::PointF(0, by - 0.5f), Gdiplus::PointF(0, by + bh + 0.5f), GColor(RGB(70, 71, 77)),
+                                           GColor(RGB(52, 53, 58)));
+            g.FillPath(&b, &p);
+        }
+        RECT line{band.left, band.bottom, band.right, band.bottom + 1};
+        HBRUSH lb = CreateSolidBrush(C.border);
+        FillRect(dc, &line, lb);
+        DeleteObject(lb);
+        RECT t{band.left + S(kPadCard), band.top, band.right - S(kPadCard), band.bottom};
+        ShadowText(dc, title, t, fCaption, C.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE, RGB(12, 12, 14));
+    }
 }
 
 void StrokeRound(HDC dc, const RECT& r, int radius, COLORREF col, float width) {

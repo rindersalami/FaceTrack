@@ -161,6 +161,10 @@ void TrackingEngine::Stop() {
     if (thread_.joinable()) thread_.join();
     if (outThread_.joinable()) outThread_.join();
     cam_.Close();
+    // DCS soll nicht auf dem letzten Blick stehen bleiben: Mitte senden
+    HeadPose zero;
+    zero.valid = true;
+    dcs_.Write(zero, AxisSigns{1, 1, 1, 1, 1, 1});
     dcs_.Close();
 }
 
@@ -210,6 +214,8 @@ void TrackingEngine::Loop() {
     float outVel[kNumAxes] = {};  // Änderung pro Bild, für die Vorhersage
     float lastSent[kNumAxes] = {};
     int lostFrames = 0;
+    std::array<Landmark, 66> lmPrev{};
+    bool lmPrevValid = false;
     // Zeiten statt Bildzahlen, damit 30 und 60 fps gleich wirken
     const double camFps = cam_.Fps() > 1 ? cam_.Fps() : 30.0;
     const int kMaxLostFrames = (std::max)(6, static_cast<int>(std::lround(0.4 * camFps)));  // ~0,4 s
@@ -222,8 +228,8 @@ void TrackingEngine::Loop() {
             cfg = settings_;
             cfgVersion = settingsVersion_;
             estimator.SetCamera(static_cast<int>(cam_.Width()), static_cast<int>(cam_.Height()), cfg.fov);
-            filter.SetParams(SmoothToMinCutoff(cfg.smoothRot, true), FilterBeta(true),
-                             SmoothToMinCutoff(cfg.smoothPos, false), FilterBeta(false),
+            filter.SetParams(SmoothToMinCutoff(cfg.smoothRot, true), FilterBeta(cfg.reactRot, true),
+                             SmoothToMinCutoff(cfg.smoothPos, false), FilterBeta(cfg.reactPos, false),
                              SteadyToDeadzone(cfg.steady, true), SteadyToDeadzone(cfg.steady, false));
         }
 
@@ -232,7 +238,33 @@ void TrackingEngine::Loop() {
             state_.error = cam_.Error();
             break;
         }
-        const FaceResult r = tracker_.Process(frame);
+        FaceResult r = tracker_.Process(frame);
+        // Vorfilter auf den Gesichtspunkten (wie AITrack vor solvePnP): beim Stillhalten wird das
+        // Zittern der einzelnen Punkte geglättet, bei Bewegung folgen sie sofort.
+        if (r.found) {
+            const float faceSize = (std::max)(1.0f, (std::max)(r.cropW, r.cropH));
+            if (!lmPrevValid) {
+                lmPrev = r.lm;
+                lmPrevValid = true;
+            } else {
+                float move = 0;
+                for (size_t i = 0; i < r.lm.size(); ++i)
+                    move += std::hypot(r.lm[i].x - lmPrev[i].x, r.lm[i].y - lmPrev[i].y);
+                move /= static_cast<float>(r.lm.size());
+                const float t = (cfg.steady < 0 ? 0 : (cfg.steady > 100 ? 100 : cfg.steady)) / 100.0f;
+                const float minA = 0.6f - 0.4f * t;               // Anteil des neuen Bildes beim Stillhalten
+                float a = minA + (1.0f - minA) * (std::min)(1.0f, move / (0.012f * faceSize));
+                a = 1.0f - std::pow(1.0f - a, static_cast<float>(30.0 / camFps));  // 60 fps wirkt gleich
+                for (size_t i = 0; i < r.lm.size(); ++i) {
+                    lmPrev[i].x += (r.lm[i].x - lmPrev[i].x) * a;
+                    lmPrev[i].y += (r.lm[i].y - lmPrev[i].y) * a;
+                    lmPrev[i].conf = r.lm[i].conf;
+                }
+                r.lm = lmPrev;
+            }
+        } else {
+            lmPrevValid = false;
+        }
 
         HeadPose raw, centered;
         const double dtRaw = lastTs ? (ts - lastTs) / 1e7 : 1.0 / 30.0;
@@ -265,7 +297,7 @@ void TrackingEngine::Loop() {
                                         centered.x, centered.y, centered.z};
             for (int a = 0; a < kNumAxes; ++a) {
                 const AxisSettings& ax = cfg.axis[a];
-                out[a] = ax.enabled ? ax.curve.Map(in[a]) : 0.0f;
+                out[a] = ax.enabled ? ax.Map(in[a]) : 0.0f;
                 outVel[a] = 0.5f * outVel[a] + 0.5f * (out[a] - lastOut[a]);
             }
             std::memcpy(lastOut, out, sizeof(out));

@@ -76,10 +76,17 @@ enum Id {
     IdMaxOut,
     IdResetAxis,
     IdLinear,
+    IdCurveNeg,
+    IdMaxInNeg,
+    IdMaxOutNeg,
+    IdLinked,
+    IdSwap,
     // Glättung
     IdSmoothRot = 240,
     IdSmoothPos,
     IdSteady,
+    IdReactRot,
+    IdReactPos,
     // Tasten
     IdKeyCenter = 260,
     IdKeyCenter2,
@@ -102,7 +109,7 @@ constexpr UINT WM_APP_SHOW = WM_APP + 2;  // zweiter Start: Fenster nach vorn ho
 constexpr UINT WM_APP_QUIT = WM_APP + 3;  // facetrack.exe --quit: laufendes FaceTrack beenden
 constexpr UINT_PTR kTimerRefresh = 1, kTimerSave = 2, kTimerEdit = 3, kTimerJoyScan = 4;
 constexpr int kMainW = 560, kMainH = 720;   // Hauptfenster (logische Pixel)
-constexpr int kSetW = 800, kSetH = 620;     // Einstellungen
+constexpr int kSetW = 1100, kSetH = 760;     // Einstellungen
 const wchar_t kWindowClass[] = L"FaceTrackMain";
 const wchar_t kSettingsClass[] = L"FaceTrackSettings";
 const wchar_t kMutexName[] = L"Local\\FaceTrack_SingleInstance";
@@ -141,13 +148,17 @@ const RECT kStatsRect = {20, 548, 540, 644};
 const RECT kHeaderRect = {0, 0, kMainW, 64};
 
 // Einstellungen: Bereiche
-const RECT kNavPanel = {16, 16, 196, 604};
-const RECT kContent = {212, 16, 784, 604};
-constexpr int kL = 232, kR = 768;  // Inhalt links/rechts
+constexpr int kTabsBottom = 46;    // Reiter oben, darunter eine feine Linie
+constexpr int kL = 24, kR = 1076;  // Inhalt links/rechts
+constexpr int kGraphW = kR - kL - 176, kGraphH = 270;  // Kurven-Graphen
+constexpr int kGraphY[2] = {126, 406};                // - Seite, + Seite
+constexpr int kSideX = kL + kGraphW + 16;        // Spalte rechts neben den Graphen
+void ToggleTracking();  // Start / Stop (Knopf, Hotkey, Infobereich)
+void RefreshStatus();
 
 struct App {
     HINSTANCE inst = nullptr;
-    HWND wnd = nullptr, set = nullptr, preview = nullptr, curve = nullptr;
+    HWND wnd = nullptr, set = nullptr, preview = nullptr, curve = nullptr, curveNeg = nullptr;
     HICON iconBig = nullptr, iconSmall = nullptr;
     UINT taskbarCreated = 0;
     Settings s;
@@ -317,7 +328,7 @@ void TrayMenu(int x, int y) {
     AppendMenuW(m, MF_STRING, IdMenuSettings, L"Settings …");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IdMenuCenter, L"Center");
-    AppendMenuW(m, MF_STRING | (g.engine.Snapshot(false).paused ? MF_CHECKED : 0), IdMenuFreeze, L"Freeze");
+    AppendMenuW(m, MF_STRING, IdMenuFreeze, g.engine.Running() ? L"Stop tracking" : L"Start tracking");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IdMenuExit, L"Exit");
     SetMenuDefaultItem(m, IdMenuOpen, FALSE);
@@ -329,7 +340,7 @@ void TrayMenu(int x, int y) {
         case IdMenuOpen: ShowMainWindow(); break;
         case IdMenuSettings: ShowSettings(); break;
         case IdMenuCenter: g.engine.RequestCenter(); break;
-        case IdMenuFreeze: g.engine.TogglePause(); break;
+        case IdMenuFreeze: ToggleTracking(); break;
         case IdMenuExit: DestroyWindow(g.wnd); break;
     }
 }
@@ -372,7 +383,7 @@ void PollHotkeys() {
     const bool c = !capturing && (KeyDown(g.s.keyCenter) || KeyDown(g.s.keyCenter2));
     const bool t = !capturing && (KeyDown(g.s.keyToggle) || KeyDown(g.s.keyToggle2));
     if (c && !wasCenter) g.engine.RequestCenter();  // nur beim Drücken, nicht beim Halten
-    if (t && !wasToggle) g.engine.TogglePause();
+    if (t && !wasToggle) ToggleTracking();
     wasCenter = c;
     wasToggle = t;
 
@@ -432,13 +443,40 @@ void UpdateAxisButtons() {
     }
 }
 
-void FillAxisCombos() {
+// side: 1 = + Seite, -1 = - Seite, 0 = beide
+void FillAxisCombos(int side = 0) {
     const AxisSettings& ax = g.s.axis[g.axis];
     const bool rot = IsRotation(g.axis);
+    const wchar_t* unit = rot ? L"°" : L" cm";
     g.loading = true;
-    FillCombo(Ctl(IdMaxIn), rot ? kRotIn : kPosIn, rot ? 9 : 6, ax.maxIn, rot ? L"°" : L" cm");
-    FillCombo(Ctl(IdMaxOut), rot ? kRotOut : kPosOut, rot ? 6 : 7, ax.maxOut, rot ? L"°" : L" cm");
+    if (side >= 0) {
+        FillCombo(Ctl(IdMaxIn), rot ? kRotIn : kPosIn, rot ? 9 : 6, ax.maxIn, unit);
+        FillCombo(Ctl(IdMaxOut), rot ? kRotOut : kPosOut, rot ? 6 : 7, ax.maxOut, unit);
+    }
+    if (side <= 0) {
+        FillCombo(Ctl(IdMaxInNeg), rot ? kRotIn : kPosIn, rot ? 9 : 6, ax.maxInNeg, unit);
+        FillCombo(Ctl(IdMaxOutNeg), rot ? kRotOut : kPosOut, rot ? 6 : 7, ax.maxOutNeg, unit);
+    }
     g.loading = false;
+}
+
+void RedrawCurves() {
+    InvalidateRect(g.curve, nullptr, FALSE);
+    InvalidateRect(g.curveNeg, nullptr, FALSE);
+}
+
+// Bei "gleich für - und +" die gerade bearbeitete Seite auf die andere übertragen
+void SyncSides(bool fromNeg) {
+    AxisSettings& ax = g.s.axis[g.axis];
+    if (!ax.linked) return;
+    if (fromNeg) {
+        ax.maxIn = ax.maxInNeg;
+        ax.maxOut = ax.maxOutNeg;
+        ax.curve = ax.curveNeg;
+    } else {
+        ax.MirrorToNeg();
+    }
+    RedrawCurves();
 }
 
 void ShowAxis(int a) {
@@ -448,9 +486,11 @@ void ShowAxis(int a) {
     AxisSettings& ax = g.s.axis[a];
     ui::ToggleSet(Ctl(IdEnabled), ax.enabled);
     ui::ToggleSet(Ctl(IdInvert), ax.invert);
+    ui::ToggleSet(Ctl(IdLinked), ax.linked);
     g.loading = false;
     FillAxisCombos();
-    CurveEditorSetAxis(g.curve, &ax, IsRotation(a));
+    CurveEditorSetAxis(g.curve, &ax, IsRotation(a), false);
+    CurveEditorSetAxis(g.curveNeg, &ax, IsRotation(a), true);
     if (g.set) InvalidateRect(g.set, nullptr, FALSE);  // Standardwerte unter den Listen
 }
 
@@ -484,6 +524,8 @@ void LoadControls() {
     ui::SliderSet(Ctl(IdSmoothRot), g.s.smoothRot);
     ui::SliderSet(Ctl(IdSmoothPos), g.s.smoothPos);
     ui::SliderSet(Ctl(IdSteady), g.s.steady);
+    ui::SliderSet(Ctl(IdReactRot), g.s.reactRot);
+    ui::SliderSet(Ctl(IdReactPos), g.s.reactPos);
     LoadKeys();
 
     HWND dev = Ctl(IdDevice);
@@ -547,10 +589,14 @@ void FillModes() {
     g.loading = false;
 }
 
+bool g_userStopped = false;  // per Stop angehalten: nicht von selbst wieder starten
+
 void RestartEngine() {
     g.engine.Stop();
     std::string err;
-    if (!g.engine.Start(g.s, err)) {
+    if (g_userStopped) {
+        g.startError.clear();
+    } else if (!g.engine.Start(g.s, err)) {
         g.startError = err;
     } else {
         g.startError.clear();
@@ -558,6 +604,13 @@ void RestartEngine() {
     g.zAvg = 0;
     g.zCount = 0;
     FillModes();
+}
+
+void ToggleTracking() {
+    g_userStopped = g.engine.Running();
+    RestartEngine();  // startet nur, wenn nicht angehalten
+    RefreshStatus();
+    InvalidateRect(g.preview, nullptr, FALSE);
 }
 
 // Bildwinkel aus dem echten Abstand zur Kamera bestimmen: der gemessene Abstand ist proportional
@@ -606,13 +659,19 @@ void ApplyComboValue(int id, float v) {
     AxisSettings& ax = g.s.axis[g.axis];
     const float hi = IsRotation(g.axis) ? 180.0f : 100.0f;
     v = v < 1 ? 1 : (v > hi ? hi : v);
-    float& cur = (id == IdMaxIn) ? ax.maxIn : ax.maxOut;
+    const bool neg = id == IdMaxInNeg || id == IdMaxOutNeg;
+    const bool isIn = id == IdMaxIn || id == IdMaxInNeg;
+    float& cur = neg ? (isIn ? ax.maxInNeg : ax.maxOutNeg) : (isIn ? ax.maxIn : ax.maxOut);
     if (std::fabs(v - cur) < 0.01f) return;
     // Kurve mit skalieren, damit ihre Form erhalten bleibt
     const float f = v / cur;
-    for (auto& p : ax.curve.points) (id == IdMaxIn ? p.in : p.out) *= f;
+    for (auto& p : (neg ? ax.curveNeg : ax.curve).points) (isIn ? p.in : p.out) *= f;
     cur = v;
-    InvalidateRect(g.curve, nullptr, FALSE);
+    if (ax.linked) {
+        SyncSides(neg);
+        FillAxisCombos(neg ? 1 : -1);  // nur die andere Seite neu füllen (hier wird ggf. getippt)
+    }
+    RedrawCurves();
     SettingsChanged();
 }
 
@@ -870,7 +929,9 @@ void PaintPreview(HWND h) {
         RECT hr{S(40), ch / 2 - S(2), cw - S(40), ch / 2 + S(54)};
         ui::Text(mem, hint, hr, ui::fSmall, ui::C.dim, DT_CENTER | DT_WORDBREAK);
     };
-    if (!g.engine.Running()) {
+    if (!g.engine.Running() && g_userStopped) {
+        EmptyState(L"Tracking is stopped", L"Press Start or your Start / stop hotkey to track again.");
+    } else if (!g.engine.Running()) {
         const std::wstring e = Widen(g.startError.empty() ? st.error : g.startError);
         if (e.empty()) {
             EmptyState(L"Starting your camera …", L"This only takes a moment.");
@@ -930,7 +991,7 @@ void Cap(HDC dc, int x, int y, int w, const std::wstring& t) {
 
 void Tile(HDC dc, int x, int y, int w, const std::wstring& value, const wchar_t* label, COLORREF valueCol, bool low = false) {
     RECT r{S(x), S(y), S(x + w), S(y + 50)};
-    ui::FillRound(dc, r, S(ui::kRadiusTile), ui::C.control, ui::C.control);
+    ui::FillGradient(dc, r, S(ui::kRadiusTile), RGB(28, 28, 31), RGB(36, 36, 40), ui::C.border);  // vertieft
     RECT v{r.left + S(12), r.top + S(5), r.right - S(8), r.top + S(30)};
     ui::Text(dc, value, v, ui::fValue, valueCol, DT_LEFT | DT_SINGLELINE);
     RECT l{r.left + S(12), r.top + S(30), r.right - S(4), r.bottom - S(3)};
@@ -946,7 +1007,7 @@ void HeaderPill(HDC dc, int& right, const std::wstring& text, COLORREF dot) {
     SelectObject(dc, of);
     const int w = sz.cx + S(38);
     RECT r{right - w, S(20), right, S(48)};
-    ui::FillRound(dc, r, (r.bottom - r.top) / 2, ui::C.card, ui::C.border);
+    ui::FillGradient(dc, r, (r.bottom - r.top) / 2, RGB(62, 63, 68), RGB(42, 43, 47), ui::C.border);  // Kapsel
     ui::Dot(dc, r.left + S(15), (r.top + r.bottom) / 2, S(4), dot);
     RECT t{r.left + S(26), r.top, r.right, r.bottom};
     ui::Text(dc, text, t, ui::fSmall, ui::C.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1011,10 +1072,7 @@ void PaintMain(HWND h) {
     // Karten
     for (const Card& c : kCards) {
         const RECT r = Scaled(c.r);
-        ui::FillRound(mem, r, S(ui::kRadiusCard), ui::C.card, ui::C.border);
-        if (c.title)
-            ui::Caption(mem, c.title, RECT{r.left + S(ui::kPadCard), r.top + S(12), r.right - S(ui::kPadCard), r.top + S(32)},
-                        ui::C.text);
+        ui::Panel(mem, r, c.title);
     }
 
     // Kamera-Info rechts im Titel der Kamera-Karte
@@ -1050,7 +1108,7 @@ void RefreshStatus() {
     InvalidateRect(g.wnd, &r, FALSE);
     RECT ci{S(150), S(80), S(530), S(108)};
     InvalidateRect(g.wnd, &ci, FALSE);
-    ui::ButtonSetText(Ctl(IdPause), g.live.paused ? L"Resume" : L"Freeze");
+    ui::ButtonSetText(Ctl(IdPause), g.engine.Running() ? L"Stop" : L"Start");
 }
 
 void CreateMainControls() {
@@ -1065,7 +1123,7 @@ void CreateMainControls() {
 
     ui::Toggle(g.wnd, IdHideCam, L"Hide camera image", 36, 488, 190, 30);
     ui::Button(g.wnd, IdCenter, L"Center", 298, 487, 110, 32, ui::kPrimary);
-    ui::Button(g.wnd, IdPause, L"Freeze", 414, 487, 110, 32);
+    ui::Button(g.wnd, IdPause, L"Stop", 414, 487, 110, 32);
 
     ui::Combo(g.wnd, IdProfile, 112, 667, 260, 30);
     ui::Button(g.wnd, IdOpenSettings, L"Settings  \u203A", 384, 666, 140, 32);
@@ -1083,44 +1141,50 @@ void ShowPage(int p) {
 void PaintSettings(HWND h) {
     Canvas cv(h);
     HDC mem = cv.mem;
-    ui::FillRound(mem, Scaled(kNavPanel), S(ui::kRadiusCard), ui::C.card, ui::C.border);
-    ui::FillRound(mem, Scaled(kContent), S(ui::kRadiusCard), ui::C.card, ui::C.border);
-    Cap(mem, 32, 30, 150, L"Settings");
-    Para(mem, 32, 556, 150, 40, L"Changes are saved\nautomatically.");
+    // Reiter oben, darunter ein Gruppenfeld für die Seite
+    RECT panel{S(8), S(kTabsBottom) - 1, cv.rc.right - S(8), cv.rc.bottom - S(8)};
+    ui::Panel(mem, panel, nullptr);
+    RECT saved{S(kR - 260), S(10), S(kR), S(42)};
+    ui::Text(mem, L"Changes are saved automatically", saved, ui::fSmall, ui::C.dim, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     // Seitentitel
-    RECT tr{S(kL), S(22), S(kR), S(58)};
-    ui::Text(mem, kPageNames[g.page], tr, ui::fTitle, ui::C.text, DT_LEFT | DT_SINGLELINE);
 
     switch (g.page) {
         case kPageAxes: {
             const AxisSettings& d = Defaults().axis[g.axis];
             const wchar_t* unit = IsRotation(g.axis) ? L"°" : L" cm";
-            Para(mem, kL, 58, kR - kL, 20, L"How far your head moves (left) maps to how far the view moves in DCS (up).");
-            Label(mem, 452, 440, 84, L"Max. head");
-            Label(mem, 540, 440, 84, L"Max. DCS");
-            Label(mem, 452, 496, 84, L"default " + Num(d.maxIn) + unit);
-            Label(mem, 540, 496, 84, L"default " + Num(d.maxOut) + unit);
-            Para(mem, kL, 530, kR - kL, 60,
-                 L"Left click in the graph: add or drag a point.  Right click: delete it.\n"
-                 L"The green marker shows where your head is right now.  \u21C4 = axis inverted.");
+            Para(mem, kL, 58, kR - kL, 20, L"Head movement (bottom) to view in DCS (up), separately for the \u2013 and + side.");
+            for (int side = 0; side < 2; ++side) {
+                const int y = kGraphY[side];
+                Label(mem, kSideX, y + 12, kR - kSideX, L"Max. head");
+                Label(mem, kSideX, y + 66, kR - kSideX, L"default " + Num(d.maxIn) + unit);
+                Label(mem, kSideX, y + 94, kR - kSideX, L"Max. DCS");
+                Label(mem, kSideX, y + 148, kR - kSideX, L"default " + Num(d.maxOut) + unit);
+            }
+            Para(mem, kL + 400, kGraphY[1] + kGraphH + 16, kR - kL - 620, 36,
+                 L"Left click: add or drag a point.  Right click: delete it.\n"
+                 L"Green = where your head is now.");
             break;
         }
         case kPageSmoothing:
-            Para(mem, kL, 58, kR - kL, 20, L"Fast head movements always come through directly.");
-            Cap(mem, kL, 92, 400, L"Smoothing rotation");
-            Para(mem, kL, 150, kR - kL, 34, L"How calm turning and nodding look. Right = calmer, with a little more delay.");
-            Cap(mem, kL, 196, 400, L"Smoothing position");
-            Para(mem, kL, 254, kR - kL, 34, L"The same for leaning (X / Y / Z).");
-            Cap(mem, kL, 300, 400, L"Anti-shake when still");
-            Para(mem, kL, 358, kR - kL, 60,
+            Para(mem, kL, 58, kR - kL, 20, L"Calm when you hold still, direct when you move.");
+            Cap(mem, kL, 84, 400, L"Smoothing rotation");
+            Para(mem, kL, 136, kR - kL, 20, L"How calm turning and nodding look. Right = calmer, a little more delay.");
+            Cap(mem, kL, 168, 400, L"Reaction rotation");
+            Para(mem, kL, 220, kR - kL, 20, L"How directly fast turns come through. Right = more direct, left = softer.");
+            Cap(mem, kL, 252, 400, L"Smoothing position");
+            Para(mem, kL, 304, kR - kL, 20, L"The same for leaning (X / Y / Z).");
+            Cap(mem, kL, 336, 400, L"Reaction position");
+            Para(mem, kL, 388, kR - kL, 20, L"How directly fast leaning comes through.");
+            Cap(mem, kL, 420, 400, L"Anti-shake when still");
+            Para(mem, kL, 472, kR - kL, 60,
                  L"While you hold your head still, a soft dead zone swallows small shakes and jitter. "
                  L"It shrinks as soon as you move, so looking around stays direct. Right = steadier view.");
             break;
         case kPageHotkeys: {
             Para(mem, kL, 58, kR - kL, 20, L"Work while DCS is in the foreground. Two bindings per action.");
             Cap(mem, kL, 92, 300, L"Center view");
-            Cap(mem, kL, 186, 300, L"Freeze on / off");
+            Cap(mem, kL, 186, 300, L"Start / stop tracking");
             Label(mem, kL, 116, 200, L"Binding 1");
             Label(mem, 504, 116, 200, L"Binding 2");
             Label(mem, kL, 210, 200, L"Binding 1");
@@ -1176,23 +1240,32 @@ HWND OnPage(int page, HWND h) {
 void CreateSettingsControls() {
     HWND w = g.set;
     for (int i = 0; i < kNumPages; ++i)
-        ui::Button(w, IdNavFirst + i, kPageNames[i], 28, 60 + i * 44, 156, 36, ui::kSegment);
+        ui::Button(w, IdNavFirst + i, kPageNames[i], 14 + i * 142, 12, 140, 34, ui::kTab);
 
     // Achsen
     for (int i = 0; i < kNumAxes; ++i)
-        OnPage(kPageAxes, ui::Button(w, IdAxisFirst + i, AxisName(i), kL + i * 90, 86, 86, 32, ui::kSegment));
-    g.curve = OnPage(kPageAxes, CreateCurveEditor(w, IdCurve, S(kL), S(128), S(kR - kL), S(300)));
-    OnPage(kPageAxes, ui::Toggle(w, IdEnabled, L"Enabled", kL, 458, 100, 30));
-    OnPage(kPageAxes, ui::Toggle(w, IdInvert, L"Invert", 338, 458, 100, 30));
-    OnPage(kPageAxes, ui::Combo(w, IdMaxIn, 452, 458, 80, 30, true));
-    OnPage(kPageAxes, ui::Combo(w, IdMaxOut, 540, 458, 80, 30, true));
-    OnPage(kPageAxes, ui::Button(w, IdLinear, L"Linear", 632, 457, 64, 32));
-    OnPage(kPageAxes, ui::Button(w, IdResetAxis, L"Default", 704, 457, 64, 32));
+        OnPage(kPageAxes, ui::Button(w, IdAxisFirst + i, AxisName(i), kL + i * 96, 84, 92, 34, ui::kTab));
+    // Zwei Graphen: - Seite links (gespiegelt), + Seite rechts
+    // Zwei Graphen untereinander: - Seite oben (gespiegelt), + Seite unten; Grenzen jeweils rechts daneben
+    g.curveNeg = OnPage(kPageAxes, CreateCurveEditor(w, IdCurveNeg, S(kL), S(kGraphY[0]), S(kGraphW), S(kGraphH)));
+    g.curve = OnPage(kPageAxes, CreateCurveEditor(w, IdCurve, S(kL), S(kGraphY[1]), S(kGraphW), S(kGraphH)));
+    OnPage(kPageAxes, ui::Combo(w, IdMaxInNeg, kSideX, kGraphY[0] + 32, kR - kSideX, 30, true));
+    OnPage(kPageAxes, ui::Combo(w, IdMaxOutNeg, kSideX, kGraphY[0] + 114, kR - kSideX, 30, true));
+    OnPage(kPageAxes, ui::Combo(w, IdMaxIn, kSideX, kGraphY[1] + 32, kR - kSideX, 30, true));
+    OnPage(kPageAxes, ui::Combo(w, IdMaxOut, kSideX, kGraphY[1] + 114, kR - kSideX, 30, true));
+    const int rowY = kGraphY[1] + kGraphH + 18;
+    OnPage(kPageAxes, ui::Toggle(w, IdEnabled, L"Enabled", kL, rowY, 110, 30));
+    OnPage(kPageAxes, ui::Toggle(w, IdInvert, L"Invert", kL + 124, rowY, 110, 30));
+    OnPage(kPageAxes, ui::Toggle(w, IdLinked, L"Symmetric", kL + 248, rowY, 130, 30));
+    OnPage(kPageAxes, ui::Button(w, IdLinear, L"Linear", kR - 200, rowY - 1, 96, 32));
+    OnPage(kPageAxes, ui::Button(w, IdResetAxis, L"Default", kR - 96, rowY - 1, 96, 32));
 
     // Glättung
-    OnPage(kPageSmoothing, ui::Slider(w, IdSmoothRot, kL, 114, kR - kL, 30));
-    OnPage(kPageSmoothing, ui::Slider(w, IdSmoothPos, kL, 218, kR - kL, 30));
-    OnPage(kPageSmoothing, ui::Slider(w, IdSteady, kL, 322, kR - kL, 30));
+    OnPage(kPageSmoothing, ui::Slider(w, IdSmoothRot, kL, 106, kR - kL, 30));
+    OnPage(kPageSmoothing, ui::Slider(w, IdReactRot, kL, 190, kR - kL, 30));
+    OnPage(kPageSmoothing, ui::Slider(w, IdSmoothPos, kL, 274, kR - kL, 30));
+    OnPage(kPageSmoothing, ui::Slider(w, IdReactPos, kL, 358, kR - kL, 30));
+    OnPage(kPageSmoothing, ui::Slider(w, IdSteady, kL, 442, kR - kL, 30));
 
     // Tasten
     OnPage(kPageHotkeys, ui::KeyBox(w, IdKeyCenter, kL, 134, 264, 32));
@@ -1214,8 +1287,8 @@ void CreateSettingsControls() {
 
     // Profile
     OnPage(kPageProfiles, ui::Button(w, IdProfileSave, L"Save as …", kL, 154, 170, 34));
-    OnPage(kPageProfiles, ui::Button(w, IdProfileImport, L"Import opentrack …", kL + 180, 154, 176, 34));
-    OnPage(kPageProfiles, ui::Button(w, IdProfileFolder, L"Open folder", kL + 366, 154, 170, 34));
+    // opentrack-Import vorerst ausgeblendet (Funktion bleibt im Code)
+    OnPage(kPageProfiles, ui::Button(w, IdProfileFolder, L"Open folder", kL + 180, 154, 170, 34));
 }
 
 // ---------- Befehle ----------
@@ -1261,12 +1334,29 @@ void OnCommand(int id, int code) {
             g.engine.RequestCenter();
             break;
         case IdPause:
-            g.engine.TogglePause();
+            ToggleTracking();
             break;
         case IdEnabled:
             ax.enabled = ui::ToggleGet(Ctl(IdEnabled));
             UpdateAxisButtons();
-            InvalidateRect(g.curve, nullptr, FALSE);
+            RedrawCurves();
+            SettingsChanged();
+            break;
+        case IdLinked:
+            ax.linked = ui::ToggleGet(Ctl(IdLinked));
+            if (ax.linked) {  // + Seite gilt dann für beide
+                ax.MirrorToNeg();
+                FillAxisCombos();
+                RedrawCurves();
+            }
+            SettingsChanged();
+            break;
+        case IdSwap:
+            std::swap(ax.maxIn, ax.maxInNeg);
+            std::swap(ax.maxOut, ax.maxOutNeg);
+            std::swap(ax.curve, ax.curveNeg);
+            FillAxisCombos();
+            RedrawCurves();
             SettingsChanged();
             break;
         case IdInvert:
@@ -1276,6 +1366,8 @@ void OnCommand(int id, int code) {
             break;
         case IdMaxIn:
         case IdMaxOut:
+        case IdMaxInNeg:
+        case IdMaxOutNeg:
         case IdFov:
             if (code == CBN_SELCHANGE) {
                 ApplyComboValue(id, ComboValue(Ctl(id), true));
@@ -1292,7 +1384,8 @@ void OnCommand(int id, int code) {
             break;
         case IdLinear:
             ax.curve.SetLinear(ax.maxIn, ax.maxOut);
-            InvalidateRect(g.curve, nullptr, FALSE);
+            ax.curveNeg.SetLinear(ax.maxInNeg, ax.maxOutNeg);
+            RedrawCurves();
             SettingsChanged();
             break;
         case IdResetAxis:
@@ -1303,9 +1396,15 @@ void OnCommand(int id, int code) {
         case IdSmoothRot:
         case IdSmoothPos:
         case IdSteady:
+        case IdReactRot:
+        case IdReactPos:
             if (code == ui::kSliderChanged) {
                 const int v = ui::SliderGet(Ctl(id));
-                (id == IdSmoothRot ? g.s.smoothRot : id == IdSmoothPos ? g.s.smoothPos : g.s.steady) = v;
+                (id == IdSmoothRot   ? g.s.smoothRot
+                 : id == IdSmoothPos ? g.s.smoothPos
+                 : id == IdReactRot  ? g.s.reactRot
+                 : id == IdReactPos  ? g.s.reactPos
+                                     : g.s.steady) = v;
                 SettingsChanged();
             }
             break;
@@ -1394,6 +1493,7 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             OnCommand(LOWORD(wp), HIWORD(wp));
             return 0;
         case WM_CURVE_CHANGED:
+            SyncSides(static_cast<int>(wp) == IdCurveNeg);
             SettingsChanged();
             return 0;
         case WM_CTLCOLORLISTBOX:
@@ -1502,6 +1602,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     const HeadPose& c = g.live.centered;
                     const float in[kNumAxes] = {c.yaw, c.pitch, c.roll, c.x, c.y, c.z};
                     CurveEditorSetLive(g.curve, in[g.axis], c.valid);
+                    CurveEditorSetLive(g.curveNeg, in[g.axis], c.valid);
                 }
             } else if (wp == kTimerSave) {
                 KillTimer(h, kTimerSave);
