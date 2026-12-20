@@ -12,6 +12,7 @@
 #include "camera.h"
 #include "dcs_output.h"
 #include "face_tracker.h"
+#include "neural_tracker.h"
 #include "pose.h"
 #include "settings.h"
 
@@ -68,6 +69,8 @@ private:
 
     Camera cam_;
     FaceTracker tracker_;
+    NeuralTracker neural_;   // Modell 4: opentrack-Neuralnet (nur wenn lokal vorhanden)
+    bool useNeural_ = false;
     DcsOutput dcs_;
     std::thread thread_;
     std::thread outThread_;
@@ -78,6 +81,9 @@ private:
     uint64_t targetSeq_ = 0;
     std::atomic<bool> run_{false};
     std::atomic<bool> centerRequest_{false};
+    void SendUdp(const float in[6], int port);
+    uintptr_t udpSock_ = ~static_cast<uintptr_t>(0);  // SOCKET, ungültig
+    bool udpWsa_ = false;
     std::atomic<bool> paused_{false};
     std::atomic<bool> zeroHeld_{false};
 

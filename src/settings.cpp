@@ -99,6 +99,9 @@ bool Settings::Load(const std::wstring& f) {
     hideCamera = GetInt(L"Anzeige", L"KameraAusblenden", hideCamera, f) != 0;
     compact = GetInt(L"Anzeige", L"Kompakt", compact, f) != 0;
     trayHintShown = GetInt(L"Anzeige", L"TrayHinweis", trayHintShown, f) != 0;
+    udpOut = GetInt(L"Ausgabe", L"OpenTrackUDP", udpOut, f) != 0;
+    udpPort = GetInt(L"Ausgabe", L"Port", udpPort, f);
+    if (udpPort < 1 || udpPort > 65535) udpPort = 4242;
     keyCenter = GetHotkey(L"Zentrieren", keyCenter, f);
     keyToggle = GetHotkey(L"AnAus", keyToggle, f);
     keyCenter2 = GetHotkey(L"Zentrieren2", keyCenter2, f);
@@ -152,6 +155,8 @@ bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Anzeige", L"KameraAusblenden", hideCamera ? 1 : 0, f);
     PutInt(L"Anzeige", L"Kompakt", compact ? 1 : 0, f);
     PutInt(L"Anzeige", L"TrayHinweis", trayHintShown ? 1 : 0, f);
+    PutInt(L"Ausgabe", L"OpenTrackUDP", udpOut ? 1 : 0, f);
+    PutInt(L"Ausgabe", L"Port", udpPort, f);
     PutHotkey(L"Zentrieren", keyCenter, f);
     PutHotkey(L"AnAus", keyToggle, f);
     PutHotkey(L"Zentrieren2", keyCenter2, f);

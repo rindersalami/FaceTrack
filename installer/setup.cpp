@@ -25,7 +25,7 @@ constexpr wchar_t kNpKey[] = L"Software\\NaturalPoint\\NATURALPOINT\\NPClient Lo
 constexpr wchar_t kNpBackup[] = L"FaceTrackPreviousPath";
 constexpr wchar_t kAppClass[] = L"FaceTrackMain";
 constexpr UINT kAppQuit = WM_APP + 3;  // wie in app_main.cpp
-constexpr wchar_t kVersion[] = L"1.1.0";
+constexpr wchar_t kVersion[] = L"1.2.0";
 
 constexpr UINT WM_SETUP_PROGRESS = WM_APP + 10;
 constexpr UINT WM_SETUP_DONE = WM_APP + 11;

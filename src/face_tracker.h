@@ -22,6 +22,7 @@ struct Landmark {
 struct FaceResult {
     bool found = false;
     bool detectorRan = false;
+    bool hasLandmarks = true;  // false beim Neuralnet-Tracker: dann nur der Kopf-Rahmen (crop*)
     float confidence = 0;     // Mittelwert über alle Punkte
     float detectMs = 0;       // Zeit Gesichtsfinder
     float landmarkMs = 0;     // Zeit Punkte-Modell (inkl. Vorbereitung)

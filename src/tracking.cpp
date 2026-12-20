@@ -1,3 +1,4 @@
+#include <winsock2.h>  // vor windows.h (über tracking.h)
 #include "tracking.h"
 
 #include <algorithm>
@@ -56,7 +57,13 @@ bool TrackingEngine::Start(const Settings& s, std::string& error) {
         std::lock_guard<std::mutex> lock(settingsMutex_);
         settings_ = s;
     }
-    if (!tracker_.Init(ExeDir() + L"\\models", s.model, 1, error)) {
+    useNeural_ = s.model == 4;
+    if (useNeural_) {
+        if (!neural_.Init(ExeDir() + L"\\models\\neuralnet", 2, error)) {
+            error = "Neuralnet: " + error;
+            return false;
+        }
+    } else if (!tracker_.Init(ExeDir() + L"\\models", s.model, 1, error)) {
         error = "Models: " + error;
         return false;
     }
@@ -156,11 +163,37 @@ void TrackingEngine::OutputLoop() {
     if (lowRes) timeEndPeriod(1);
 }
 
+// opentrack "UDP over network": 6 double (x, y, z in cm, yaw, pitch, roll in Grad) an localhost.
+// Gesendet wird die geglättete, zentrierte Kopfbewegung ohne unsere Kurven: die macht dann opentrack.
+void TrackingEngine::SendUdp(const float in[6], int port) {
+    if (udpSock_ == INVALID_SOCKET) {
+        WSADATA wd;
+        if (!udpWsa_) {
+            if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return;
+            udpWsa_ = true;
+        }
+        udpSock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (udpSock_ == INVALID_SOCKET) return;
+    }
+    // opentrack-Richtungen wie bei TrackIR (gleiche Vorzeichen wie unsere DCS-Ausgabe)
+    double d[6] = {in[3] * kBaseSign[3], in[4] * kBaseSign[4], in[5] * kBaseSign[5],
+                   in[0] * kBaseSign[0], in[1] * kBaseSign[1], in[2] * kBaseSign[2]};
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(static_cast<u_short>(port));
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(udpSock_, reinterpret_cast<const char*>(d), sizeof(d), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+}
+
 void TrackingEngine::Stop() {
     run_ = false;
     if (thread_.joinable()) thread_.join();
     if (outThread_.joinable()) outThread_.join();
     cam_.Close();
+    if (udpSock_ != INVALID_SOCKET) {
+        closesocket(udpSock_);
+        udpSock_ = INVALID_SOCKET;
+    }
     // DCS soll nicht auf dem letzten Blick stehen bleiben: Mitte senden
     HeadPose zero;
     zero.valid = true;
@@ -238,10 +271,26 @@ void TrackingEngine::Loop() {
             state_.error = cam_.Error();
             break;
         }
-        FaceResult r = tracker_.Process(frame);
+        FaceResult r;
+        NeuralResult nr;
+        if (useNeural_) {
+            nr = neural_.Process(frame);
+            r.found = nr.found;
+            r.detectorRan = nr.localizerRan;
+            r.hasLandmarks = false;
+            r.landmarkMs = nr.ms;
+            r.confidence = nr.conf;
+            r.cropX = nr.boxX;
+            r.cropY = nr.boxY;
+            r.cropW = nr.boxW;
+            r.cropH = nr.boxH;
+            estimator.SkipShape();  // keine Gesichtspunkte: nichts zu lernen
+        } else {
+            r = tracker_.Process(frame);
+        }
         // Vorfilter auf den Gesichtspunkten (wie AITrack vor solvePnP): beim Stillhalten wird das
         // Zittern der einzelnen Punkte geglättet, bei Bewegung folgen sie sofort.
-        if (r.found) {
+        if (r.found && r.hasLandmarks) {
             const float faceSize = (std::max)(1.0f, (std::max)(r.cropW, r.cropH));
             if (!lmPrevValid) {
                 lmPrev = r.lm;
@@ -254,6 +303,13 @@ void TrackingEngine::Loop() {
                 const float t = (cfg.steady < 0 ? 0 : (cfg.steady > 100 ? 100 : cfg.steady)) / 100.0f;
                 const float minA = 0.6f - 0.4f * t;               // Anteil des neuen Bildes beim Stillhalten
                 float a = minA + (1.0f - minA) * (std::min)(1.0f, move / (0.012f * faceSize));
+                // Ist sich das Modell unsicher (schlechtes Licht, Hand im Gesicht, Kopf weit gedreht),
+                // stärker glätten: unsichere Punkte zittern am meisten.
+                float conf = 0;
+                for (const Landmark& l : r.lm) conf += l.conf;
+                conf /= static_cast<float>(r.lm.size());
+                const float sure = (std::min)(1.0f, (std::max)(0.0f, (conf - 0.35f) / 0.4f));
+                a *= 0.55f + 0.45f * sure;
                 a = 1.0f - std::pow(1.0f - a, static_cast<float>(30.0 / camFps));  // 60 fps wirkt gleich
                 for (size_t i = 0; i < r.lm.size(); ++i) {
                     lmPrev[i].x += (r.lm[i].x - lmPrev[i].x) * a;
@@ -271,12 +327,17 @@ void TrackingEngine::Loop() {
         lastTs = ts;
         const double dt = dtRaw > 0 && dtRaw < 1.0 ? dtRaw : 1.0 / 30.0;
         if (dcs_.TakeRecenterRequest()) centerRequest_ = true;  // Zentrieren-Taste in DCS
-        if (r.found && estimator.Estimate(r.lm, raw)) {
+        const bool poseOk = r.found && (useNeural_ ? estimator.FromNeural(nr.q, nr.cx, nr.cy, nr.size, raw)
+                                                   : estimator.Estimate(r.lm, raw));
+        if (poseOk) {
             // Nach kurzem Aussetzer läuft der Filter einfach weiter: kein Sprung
             const HeadPose smooth = filter.Smooth(raw, dt * (lostFrames + 1));
             lostFrames = 0;
             ++validStreak;
-            if (!filter.HasCenter() && validStreak >= kCenterAfter) filter.SetCenter(smooth);
+            // Erst zentrieren, wenn die Gesichtsform gelernt ist (sonst verschiebt sich die Mitte danach).
+            // Schaut man am Anfang nicht zur Kamera, nach 4 s ohne Formlernen weiter.
+            if (!estimator.ShapeReady() && validStreak >= 4 * kCenterAfter) estimator.SkipShape();
+            if (!filter.HasCenter() && validStreak >= kCenterAfter && estimator.ShapeReady()) filter.SetCenter(smooth);
             if (centerRequest_.exchange(false)) filter.SetCenter(smooth);
             centered = filter.Centered(smooth);
         } else {
@@ -284,6 +345,7 @@ void TrackingEngine::Loop() {
             if (!r.found && lostFrames > kMaxLostFrames) {
                 // Gesicht länger weg: alles neu aufbauen
                 estimator.Reset();
+                neural_.Reset();
                 filter.Reset();
                 validStreak = 0;
             }
@@ -295,6 +357,7 @@ void TrackingEngine::Loop() {
         if (centered.valid) {
             const float in[kNumAxes] = {centered.yaw, centered.pitch, centered.roll,
                                         centered.x, centered.y, centered.z};
+            if (cfg.udpOut) SendUdp(in, cfg.udpPort);
             for (int a = 0; a < kNumAxes; ++a) {
                 const AxisSettings& ax = cfg.axis[a];
                 out[a] = ax.enabled ? ax.Map(in[a]) : 0.0f;

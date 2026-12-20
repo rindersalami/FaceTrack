@@ -63,6 +63,8 @@ enum Id {
     IdCamMode,
     IdCalibDist,
     IdCalibrate,
+    IdUdpOut,
+    IdUdpPort,
     // Profile
     IdProfileSave = 180,
     IdProfileImport,
@@ -131,6 +133,7 @@ const ModelInfo kModels[] = {
     {1, L"Balanced  · ~3 % CPU"},
     {2, L"Accurate  · ~4.5 % CPU"},
     {3, L"Very accurate  · ~5 % CPU"},
+    {4, L"Neuralnet (opentrack model) · direct head pose, steady at big turns"},
 };
 constexpr int kNumModels = sizeof(kModels) / sizeof(kModels[0]);
 
@@ -218,6 +221,7 @@ bool SamePath(std::wstring a, std::wstring b) {
 }
 
 bool ModelInstalled(int id) {
+    if (id == 4) return NeuralTracker::Installed(ExeDir() + L"\\models\\neuralnet");
     const std::wstring p = ExeDir() + L"\\models\\lm_model" + std::to_wstring(id) + L"_opt.onnx";
     return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
@@ -497,6 +501,9 @@ void ShowAxis(int a) {
 void FillFov() {
     g.loading = true;
     FillCombo(Ctl(IdFov), kFovs, 8, g.s.fov, L"°");
+    const float ports[] = {4242, 5555};
+    FillCombo(Ctl(IdUdpPort), ports, 2, static_cast<float>(g.s.udpPort), L"");
+    ui::ToggleSet(Ctl(IdUdpOut), g.s.udpOut);
     g.loading = false;
 }
 
@@ -649,6 +656,13 @@ void Calibrate() {
 // Eingetippter oder gewählter Wert für Max. Kopf / Max. DCS / Bildwinkel übernehmen
 void ApplyComboValue(int id, float v) {
     if (v <= 0) return;
+    if (id == IdUdpPort) {
+        const int p = static_cast<int>(v);
+        if (p < 1 || p > 65535 || p == g.s.udpPort) return;
+        g.s.udpPort = p;
+        SettingsChanged();
+        return;
+    }
     if (id == IdFov) {
         v = v < 20 ? 20 : (v > 160 ? 160 : v);
         if (std::fabs(v - g.s.fov) < 0.01f) return;
@@ -879,7 +893,10 @@ void PaintPreview(HWND h) {
         }
         auto X = [&](float v) { return dx + static_cast<int>(v * scale); };
         auto Y = [&](float v) { return dy + static_cast<int>(v * scale); };
-        if (st.face.found) {
+        if (st.face.found && !st.face.hasLandmarks) {  // Neuralnet: Kopf-Rahmen
+            RECT br{X(st.face.cropX), Y(st.face.cropY), X(st.face.cropX + st.face.cropW), Y(st.face.cropY + st.face.cropH)};
+            ui::StrokeRound(mem, br, S(4), st.face.confidence >= 0.5f ? ui::C.good : ui::C.warn, 2.0f);
+        } else if (st.face.found) {
             for (const auto& l : st.face.lm) {
                 ui::Dot(mem, X(l.x), Y(l.y), S(2), l.conf >= 0.5f ? ui::C.good : ui::C.warn);
             }
@@ -1217,6 +1234,12 @@ void PaintSettings(HWND h) {
                  L"leaning (X / Y / Z).  Easiest: sit normally, measure the distance from the camera to your eyes, "
                  L"enter it and click Calibrate.  FaceTrack then works out the angle for you.  "
                  L"Calibrate again after changing the resolution.");
+            Cap(mem, kL, 574, 300, L"opentrack (optional)");
+            Label(mem, 372, 580, 200, L"Port");
+            Para(mem, kL, 640, kR - kL, 60,
+                 L"DCS keeps getting FaceTrack directly.  If you also use opentrack (e.g. for other games), set its input "
+                 L"to \x201CUDP over network\x201D with the same port.  It gets your smoothed head movement without "
+                 L"FaceTrack's curves.");
             break;
         case kPageProfiles: {
             Para(mem, kL, 58, kR - kL, 20, L"Switch profiles in the main window.");
@@ -1284,6 +1307,8 @@ void CreateSettingsControls() {
         SendMessageW(dist, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((std::to_wstring(cm) + L" cm").c_str()));
     SendMessageW(dist, CB_SETCURSEL, 3, 0);  // 70 cm
     OnPage(kPageCamera, ui::Button(w, IdCalibrate, L"Calibrate", 504, 389, 130, 32, ui::kPrimary));
+    OnPage(kPageCamera, ui::Toggle(w, IdUdpOut, L"Also send to opentrack (UDP)", kL, 600, 260, 30));
+    OnPage(kPageCamera, ui::Combo(w, IdUdpPort, 372, 600, 120, 30, true));
 
     // Profile
     OnPage(kPageProfiles, ui::Button(w, IdProfileSave, L"Save as …", kL, 154, 170, 34));
@@ -1324,6 +1349,10 @@ void OnCommand(int id, int code) {
             break;
         case IdProfileFolder:
             ShellExecuteW(g.set, L"open", ProfilesDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case IdUdpOut:
+            g.s.udpOut = ui::ToggleGet(Ctl(IdUdpOut));
+            SettingsChanged();
             break;
         case IdHideCam:
             g.s.hideCamera = ui::ToggleGet(Ctl(IdHideCam));
@@ -1369,6 +1398,7 @@ void OnCommand(int id, int code) {
         case IdMaxInNeg:
         case IdMaxOutNeg:
         case IdFov:
+        case IdUdpPort:
             if (code == CBN_SELCHANGE) {
                 ApplyComboValue(id, ComboValue(Ctl(id), true));
             } else if (code == CBN_EDITCHANGE) {
@@ -1378,7 +1408,7 @@ void OnCommand(int id, int code) {
                 KillTimer(g.wnd, kTimerEdit);
                 g.pendingEdit = 0;
                 ApplyComboValue(id, ComboValue(Ctl(id), false));
-                if (id == IdFov) FillFov();
+                if (id == IdFov || id == IdUdpPort) FillFov();
                 else FillAxisCombos();
             }
             break;

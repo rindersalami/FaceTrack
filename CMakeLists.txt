@@ -14,7 +14,7 @@ add_executable(camtest
   src/main.cpp
   src/camera.cpp
 )
-target_link_libraries(camtest PRIVATE mfplat mf mfreadwrite mfuuid ole32 gdi32 user32)
+target_link_libraries(camtest PRIVATE ws2_32 mfplat mf mfreadwrite mfuuid ole32 gdi32 user32)
 
 # FaceTrack: Oberfläche + Tracking (ONNX Runtime + OpenSeeFace-Modelle)
 set(ORT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime)
@@ -28,11 +28,12 @@ add_executable(facetrack WIN32
   src/joystick.cpp
   src/camera.cpp
   src/face_tracker.cpp
+  src/neural_tracker.cpp
   src/pose.cpp
   src/dcs_output.cpp
 )
 target_include_directories(facetrack PRIVATE ${ORT_DIR}/include)
-target_link_libraries(facetrack PRIVATE ${ORT_DIR}/lib/onnxruntime.lib mfplat mf mfreadwrite mfuuid ole32 gdi32 user32
+target_link_libraries(facetrack PRIVATE ${ORT_DIR}/lib/onnxruntime.lib ws2_32 mfplat mf mfreadwrite mfuuid ole32 gdi32 user32
   advapi32 comctl32 shell32 winmm dwmapi uxtheme comdlg32 dinput8 dxguid gdiplus)
 
 # Etappe 4: eigene TrackIR-kompatible Schnittstelle für DCS
@@ -88,3 +89,8 @@ add_custom_command(TARGET facetrack POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ORT_DIR}/lib/onnxruntime.dll $<TARGET_FILE_DIR:facetrack>
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/models $<TARGET_FILE_DIR:facetrack>/models
 )
+
+# Test für den Neuralnet-Tracker (nur Entwicklung)
+add_executable(nntest tools/nntest.cpp src/camera.cpp src/neural_tracker.cpp src/pose.cpp)
+target_include_directories(nntest PRIVATE ${ORT_DIR}/include)
+target_link_libraries(nntest PRIVATE ${ORT_DIR}/lib/onnxruntime.lib mfplat mf mfreadwrite mfuuid ole32 user32)

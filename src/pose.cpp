@@ -178,18 +178,51 @@ double PoseEstimator::Residuals(const double R[9], const double t[3], double* r)
     return sum;
 }
 
+void PoseEstimator::LearnShape(const std::array<Landmark, 66>& lm, const double R[9], const double t[3],
+                               double yawDeg, double pitchDeg, double rollDeg) {
+    // Nur ziemlich frontal und ruhig lernen: dann ist die Abweichung im Bild vor allem Gesichtsform.
+    if (std::fabs(yawDeg) > 10 || std::fabs(pitchDeg) > 12 || std::fabs(rollDeg) > 10) return;
+    constexpr int kFrames = 24;
+    for (int k = 0; k < n_; ++k) {
+        const int i = idx_[k];
+        const double* p = obj_[k];
+        // Punkt in Kamerakoordinaten, dann den Bildpunkt auf gleicher Tiefe zurückprojizieren
+        const double X = R[0] * p[0] + R[1] * p[1] + R[2] * p[2] + t[0];
+        const double Y = R[3] * p[0] + R[4] * p[1] + R[5] * p[2] + t[1];
+        const double Z = R[6] * p[0] + R[7] * p[1] + R[8] * p[2] + t[2];
+        const double dx = (lm[i].x - cx_) * Z / fx_ - X, dy = (lm[i].y - cy_) * Z / fx_ - Y;
+        // zurück ins Kopfsystem (R transponiert), nur x/y
+        adjSum_[i][0] += R[0] * dx + R[3] * dy;
+        adjSum_[i][1] += R[1] * dx + R[4] * dy;
+    }
+    if (++adjFrames_ < kFrames) return;
+    for (int k = 0; k < n_; ++k) {
+        const int i = idx_[k];
+        for (int c = 0; c < 2; ++c) {
+            double v = adj_[i][c] + 0.8 * adjSum_[i][c] / kFrames;
+            v = v < -0.06 ? -0.06 : (v > 0.06 ? 0.06 : v);  // höchstens ~7 % der Gesichtsbreite
+            adj_[i][c] = v;
+        }
+    }
+    shapeDone_ = true;
+}
+
 bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) {
     out = HeadPose{};
     n_ = 0;
     double wSum = 0;
     for (int k = 0; k < kNumPosePts; ++k) {
         const int i = kPosePts[k];
-        obj_[n_][0] = -kFace3d[i][0];  // gespiegelt, siehe kR0
-        obj_[n_][1] = kFace3d[i][1];
+        obj_[n_][0] = -kFace3d[i][0] + adj_[i][0];  // gespiegelt, siehe kR0; plus gelernte Form
+        obj_[n_][1] = kFace3d[i][1] + adj_[i][1];
         obj_[n_][2] = kFace3d[i][2];
+        idx_[n_] = i;
         img_[n_][0] = lm[i].x;
         img_[n_][1] = lm[i].y;
         double w = lm[i].conf > 0.05f ? lm[i].conf : 0.05f;
+        // Kinn bewegt sich beim Reden und Mundöffnen mit: nur schwach zählen,
+        // sonst nickt der Blick beim Sprechen (Funk!) mit.
+        if (i == 8) w *= 0.2;
         // Kieferpunkte auf der abgewandten Seite sind beim Drehen verdeckt und nur geraten:
         // je weiter der Kopf weg dreht, desto weniger zählen sie (Richtung aus dem letzten Bild).
         if (have_ && (i <= 2 || (i >= 14 && i <= 16))) {
@@ -324,6 +357,8 @@ bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) 
     const double yaw = std::atan2(Rrel[2], Rrel[8]);
     const double roll = std::atan2(Rrel[3], Rrel[4]);
 
+    if (!shapeDone_) LearnShape(lm, R, t, yaw * 180.0 / kPi, pitch * 180.0 / kPi, roll * 180.0 / kPi);
+
     out.valid = true;
     out.yaw = static_cast<float>(yaw * 180.0 / kPi);
     out.pitch = static_cast<float>(pitch * 180.0 / kPi);
@@ -332,6 +367,36 @@ bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) 
     out.y = static_cast<float>(t[1] * kCmPerUnit);
     out.z = static_cast<float>(t[2] * kCmPerUnit);
     out.rmsPx = static_cast<float>(std::sqrt(err / (wSum > 0 ? wSum : 1)));
+    return true;
+}
+
+bool PoseEstimator::FromNeural(const float q[4], float cxPx, float cyPx, float halfSizePx, HeadPose& out) {
+    out = HeadPose{};
+    if (!(halfSizePx > 1)) return false;
+    const double w = q[0], x = q[1], y = q[2], z = q[3];
+    const double Rr[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - w * z),     2 * (x * z + w * y),
+                          2 * (x * y + w * z),     1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                          2 * (x * z - w * y),     2 * (y * z + w * x),     1 - 2 * (x * x + y * y)};
+    // gleiche Zerlegung wie bei den Gesichtspunkten: Rr = Ry(yaw) * Rx(pitch) * Rz(roll)
+    const double sp = -Rr[5];
+    const double pitch = std::asin(sp < -1 ? -1 : (sp > 1 ? 1 : sp));
+    const double yaw = std::atan2(Rr[2], Rr[8]);
+    const double roll = std::atan2(Rr[3], Rr[4]);
+    const double zc = fx_ * 20.0 / (2.0 * halfSizePx);  // cm
+    const double xc = (cxPx - cx_) * zc / fx_, yc = (cyPx - cy_) * zc / fx_;
+    // für die Achsen-Anzeige (Project): Modell -> Kamera = Rr * R0
+    MatMul(Rr, kR0, R_);
+    t_[0] = xc / kCmPerUnit;
+    t_[1] = yc / kCmPerUnit;
+    t_[2] = zc / kCmPerUnit;
+    have_ = true;
+    out.valid = true;
+    out.yaw = static_cast<float>(yaw * 180.0 / kPi);
+    out.pitch = static_cast<float>(pitch * 180.0 / kPi);
+    out.roll = static_cast<float>(roll * 180.0 / kPi);
+    out.x = static_cast<float>(xc);
+    out.y = static_cast<float>(yc);
+    out.z = static_cast<float>(zc);
     return true;
 }
 

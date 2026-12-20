@@ -21,13 +21,20 @@ class PoseEstimator {
 public:
     // hfovDeg: horizontaler Bildwinkel der Kamera
     void SetCamera(int width, int height, float hfovDeg);
-    void Reset() {
+    void Reset() {  // die gelernte Gesichtsform bleibt erhalten
         have_ = false;
         rejects_ = 0;
     }
+    // Gesichtsform: in den ersten Sekunden frontal lernt der Tracker die Abweichung deines
+    // Gesichts vom Durchschnittsmodell (nur x/y, begrenzt). ShapeReady: fertig oder aufgegeben.
+    bool ShapeReady() const { return shapeDone_; }
+    void SkipShape() { shapeDone_ = true; }
 
     // Rohe Pose relativ zur Kamera (ohne Zentrierung)
     bool Estimate(const std::array<Landmark, 66>& lm, HeadPose& out);
+    // Pose direkt vom Neuralnet: Drehung (w, x, y, z) in Kamera-Achsen (frontal = keine Drehung),
+    // Kopfmitte im Bild und halbe Kopfhöhe in Pixeln (Kopfhöhe ~20 cm wie bei opentrack)
+    bool FromNeural(const float q[4], float cxPx, float cyPx, float halfSizePx, HeadPose& out);
 
     // Projiziert einen Punkt im Kopf-Koordinatensystem (Modelleinheiten) ins Bild,
     // mit der zuletzt berechneten Pose. Für die Achsen-Anzeige.
@@ -48,4 +55,13 @@ private:
     double obj_[kMaxPts][3] = {};
     double img_[kMaxPts][2] = {};
     double w_[kMaxPts] = {};
+    int idx_[kMaxPts] = {};  // Landmarke zu jedem Punkt
+
+    // gelernte Gesichtsform (Modelleinheiten, im gespiegelten Modell)
+    double adj_[66][2] = {};
+    double adjSum_[66][2] = {};
+    int adjFrames_ = 0;
+    bool shapeDone_ = false;
+    void LearnShape(const std::array<Landmark, 66>& lm, const double R[9], const double t[3], double yawDeg,
+                    double pitchDeg, double rollDeg);
 };

@@ -1,5 +1,12 @@
 ﻿# Third-party notices
 
+## opentrack neuralnet tracker (optional model 4)
+
+`src/neural_tracker.cpp` runs the networks of opentrack's neuralnet tracker by Michael Welter
+(https://github.com/opentrack/opentrack, https://github.com/opentrack/neuralnet-tracker-traincode,
+ISC License for the code). The pre- and post-processing follows opentrack's `tracker-neuralnet`.
+The model files themselves are not distributed with FaceTrack.
+
 ## Face tracking models (models/*.onnx)
 
 The models come from **OpenSeeFace** by Emiliano Gerardo (emilianavt),

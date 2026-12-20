@@ -66,6 +66,10 @@ struct Settings {
     bool compact = false;      // Einstellungen rechts eingeklappt
     bool trayHintShown = false; // Hinweis "läuft im Hintergrund weiter" schon gezeigt
 
+    // Zusätzlich an opentrack senden (Eingang "UDP over network"), DCS bleibt direkt
+    bool udpOut = false;
+    int udpPort = 4242;
+
     // Tasten
     Hotkey keyCenter{MOD_CONTROL | MOD_SHIFT, 'C'};
     Hotkey keyToggle{MOD_CONTROL | MOD_SHIFT, 'T'};  // Tracking an/aus (Blick bleibt stehen)
