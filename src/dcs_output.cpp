@@ -1,5 +1,7 @@
 #include "dcs_output.h"
 
+#include "game_data.h"
+
 #include <windows.h>
 
 #include <cstring>
@@ -7,6 +9,7 @@
 
 namespace {
 const wchar_t kKey[] = L"Software\\NaturalPoint\\NATURALPOINT\\NPClient Location";
+const wchar_t kFtKey[] = L"Software\\Freetrack\\FreeTrackClient";
 const wchar_t kBackup[] = L"FaceTrackPreviousPath";
 
 std::wstring ReadValue(HKEY key, const wchar_t* name) {
@@ -62,10 +65,38 @@ bool DcsOutput::Open(std::string& error) {
     shm_->version = kFaceTrackVersion;
     shm_->tickMs = GetTickCount64();
     InterlockedExchange(&shm_->alive, 1);
+
+    // FreeTrack-Speicher (für Programme, die ihn direkt lesen); Fehler hier sind nicht schlimm
+    if (HANDLE fm = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(FTHeap), FREETRACK_HEAP)) {
+        ft_ = static_cast<FTHeap*>(MapViewOfFile(fm, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(FTHeap)));
+        if (ft_) {
+            ftMap_ = fm;
+            ftMutex_ = CreateMutexW(nullptr, FALSE, FREETRACK_MUTEX);
+            ft_->data.DataID = 1;
+            ft_->data.CamWidth = 100;
+            ft_->data.CamHeight = 250;
+            ft_->GameID2 = 0;
+            ft_->table_ints[0] = ft_->table_ints[1] = 0;
+        } else {
+            CloseHandle(fm);
+        }
+    }
     return true;
 }
 
 void DcsOutput::Close() {
+    if (ft_) {
+        UnmapViewOfFile(ft_);
+        ft_ = nullptr;
+    }
+    if (ftMutex_) {
+        CloseHandle(static_cast<HANDLE>(ftMutex_));
+        ftMutex_ = nullptr;
+    }
+    if (ftMap_) {
+        CloseHandle(static_cast<HANDLE>(ftMap_));
+        ftMap_ = nullptr;
+    }
     if (shm_) {
         InterlockedExchange(&shm_->alive, 0);
         UnmapViewOfFile(shm_);
@@ -93,21 +124,44 @@ void DcsOutput::Write(const HeadPose& p, const AxisSigns& s) {
     MemoryBarrier();
     InterlockedIncrement(&shm_->seq);  // gerade: fertig
     InterlockedIncrement(&shm_->frame);
+
+    if (ft_) {
+        constexpr float d2r = 3.14159265358979f / 180.0f;
+        const bool locked = ftMutex_ && WaitForSingleObject(static_cast<HANDLE>(ftMutex_), 4) == WAIT_OBJECT_0;
+        FTData& d = ft_->data;
+        d.Yaw = d.RawYaw = shm_->yaw * d2r;
+        d.Pitch = d.RawPitch = shm_->pitch * d2r;
+        d.Roll = d.RawRoll = shm_->roll * d2r;
+        d.X = d.RawX = shm_->x * 10.0f;
+        d.Y = d.RawY = shm_->y * 10.0f;
+        d.Z = d.RawZ = shm_->z * 10.0f;
+        if (++d.DataID > (1u << 29)) d.DataID = 1;
+        // Spiele-ID-Abgleich wie opentrack: Schlüssel eintragen, dann GameID2 setzen
+        const int32_t id = ft_->GameID;
+        if (id != ft_->GameID2) {
+            const GameInfo* gi = FindGame(id);
+            for (int i = 0; i < 8; ++i) ft_->table[i] = gi && gi->hasKey ? gi->key[i] : 0;
+            MemoryBarrier();
+            ft_->GameID2 = id;
+        }
+        if (locked) ReleaseMutex(static_cast<HANDLE>(ftMutex_));
+    }
 }
 
 bool DcsOutput::TakeRecenterRequest() { return shm_ && InterlockedExchange(&shm_->recenter, 0) != 0; }
 
-std::wstring ReadNpClientPath() {
+namespace {
+std::wstring ReadPath(const wchar_t* regKey) {
     HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return {};
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, regKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return {};
     std::wstring v = ReadValue(key, L"Path");
     RegCloseKey(key);
     return v;
 }
 
-bool RegisterNpClient(const std::wstring& dllDir, std::wstring& previous, std::string& error) {
+bool RegisterPath(const wchar_t* regKey, const std::wstring& dllDir, std::wstring& previous, std::string& error) {
     HKEY key;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &key, nullptr) !=
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, regKey, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &key, nullptr) !=
         ERROR_SUCCESS) {
         error = "Could not open registry key";
         return false;
@@ -129,9 +183,9 @@ bool RegisterNpClient(const std::wstring& dllDir, std::wstring& previous, std::s
     return ok;
 }
 
-bool UnregisterNpClient(std::wstring& restored, std::string& error) {
+bool UnregisterPath(const wchar_t* regKey, std::wstring& restored, std::string& error) {
     HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kKey, 0, KEY_READ | KEY_WRITE, &key) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, regKey, 0, KEY_READ | KEY_WRITE, &key) != ERROR_SUCCESS) {
         restored.clear();
         return true;  // nichts eingetragen
     }
@@ -142,3 +196,11 @@ bool UnregisterNpClient(std::wstring& restored, std::string& error) {
     if (!ok) error = "Could not write registry value";
     return ok;
 }
+}  // namespace
+
+std::wstring ReadNpClientPath() { return ReadPath(kKey); }
+bool RegisterNpClient(const std::wstring& d, std::wstring& p, std::string& e) { return RegisterPath(kKey, d, p, e); }
+bool UnregisterNpClient(std::wstring& r, std::string& e) { return UnregisterPath(kKey, r, e); }
+std::wstring ReadFreeTrackPath() { return ReadPath(kFtKey); }
+bool RegisterFreeTrack(const std::wstring& d, std::wstring& p, std::string& e) { return RegisterPath(kFtKey, d, p, e); }
+bool UnregisterFreeTrack(std::wstring& r, std::string& e) { return UnregisterPath(kFtKey, r, e); }

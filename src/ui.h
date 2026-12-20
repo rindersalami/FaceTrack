@@ -74,6 +74,7 @@ constexpr WORD kSliderChanged = 0x7001;
 HWND Slider(HWND parent, int id, int x, int y, int w, int h);
 void SliderSet(HWND s, int v);
 int SliderGet(HWND s);
+void SliderHideValue(HWND s);
 
 // Tastenfeld: anklicken, Tastenkombination drücken (Entf = löschen, Esc = abbrechen)
 constexpr WORD kKeyChanged = 0x7002;

@@ -367,6 +367,7 @@ bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) 
     out.y = static_cast<float>(t[1] * kCmPerUnit);
     out.z = static_cast<float>(t[2] * kCmPerUnit);
     out.rmsPx = static_cast<float>(std::sqrt(err / (wSum > 0 ? wSum : 1)));
+    AddNeck(Rrel, 6.0, 10.0, out);  // Nasenspitze -> Nacken: ~6 cm tiefer, ~10 cm weiter hinten
     return true;
 }
 
@@ -397,6 +398,7 @@ bool PoseEstimator::FromNeural(const float q[4], float cxPx, float cyPx, float h
     out.x = static_cast<float>(xc);
     out.y = static_cast<float>(yc);
     out.z = static_cast<float>(zc);
+    AddNeck(Rr, 6.0, 1.0, out);  // Kopfmitte -> Nacken: ~6 cm tiefer, kaum weiter hinten
     return true;
 }
 

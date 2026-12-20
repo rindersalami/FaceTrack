@@ -26,6 +26,25 @@ struct Frame {
     std::vector<uint8_t> uv;
 };
 
+// Bildeinstellungen der Kamera (UVC über DirectShow-Schnittstellen der Media-Foundation-Quelle)
+enum CamProp {
+    kCamExposure,    // Belichtung (IAMCameraControl), meist log2 Sekunden, z. B. -6 = 1/64 s
+    kCamGain,        // Verstärkung
+    kCamBrightness,
+    kCamContrast,
+    kCamGamma,
+    kCamSharpness,
+    kCamBacklight,   // Gegenlichtausgleich
+    kCamPowerLine,   // Flimmerschutz: 0 aus, 1 = 50 Hz, 2 = 60 Hz
+    kNumCamProps
+};
+
+struct CamPropInfo {
+    bool supported = false;
+    long min = 0, max = 0, step = 1, def = 0, value = 0;
+    bool canAuto = false, isAuto = false;
+};
+
 class Camera {
 public:
     Camera() = default;
@@ -53,6 +72,12 @@ public:
     const std::string& Error() const { return error_; }
 
     std::vector<CameraMode> modes;  // alle Modi, die die Kamera anbietet
+
+    // Bildeinstellungen lesen / setzen (nur bei offener Kamera)
+    bool GetControl(int p, CamPropInfo& info) const;
+    bool SetControl(int p, long value, bool autoMode);
+    // Eigenes Einstellungsfenster des Kameratreibers (alle Regler des Herstellers)
+    void ShowDriverDialog(void* ownerHwnd);
 
 private:
     IMFSourceReader* reader_ = nullptr;

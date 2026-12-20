@@ -5,6 +5,11 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <strmif.h>
+#include <olectl.h>
+
+#pragma comment(lib, "strmiids.lib")
+#pragma comment(lib, "oleaut32.lib")
 
 #include <cmath>
 #include <cstring>
@@ -76,6 +81,95 @@ std::vector<std::wstring> Camera::ListDevices() {
         FreeDevices(devs, n);
     }
     return out;
+}
+
+namespace {
+// kCam* -> (Kamerasteuerung?, Eigenschaft)
+bool PropTarget(int p, bool& camCtl, long& id) {
+    camCtl = false;
+    switch (p) {
+        case kCamExposure: camCtl = true; id = CameraControl_Exposure; return true;
+        case kCamGain: id = VideoProcAmp_Gain; return true;
+        case kCamBrightness: id = VideoProcAmp_Brightness; return true;
+        case kCamContrast: id = VideoProcAmp_Contrast; return true;
+        case kCamGamma: id = VideoProcAmp_Gamma; return true;
+        case kCamSharpness: id = VideoProcAmp_Sharpness; return true;
+        case kCamBacklight: id = VideoProcAmp_BacklightCompensation; return true;
+        case kCamPowerLine: id = 13; return true;  // KSPROPERTY_VIDEOPROCAMP_POWERLINE_FREQUENCY
+    }
+    return false;
+}
+}  // namespace
+
+bool Camera::GetControl(int p, CamPropInfo& info) const {
+    info = CamPropInfo{};
+    if (!source_) return false;
+    bool camCtl;
+    long id;
+    if (!PropTarget(p, camCtl, id)) return false;
+    long mn = 0, mx = 0, st = 0, df = 0, caps = 0, val = 0, flags = 0;
+    HRESULT hr;
+    if (camCtl) {
+        IAMCameraControl* c = nullptr;
+        if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&c)))) return false;
+        hr = c->GetRange(id, &mn, &mx, &st, &df, &caps);
+        if (SUCCEEDED(hr)) hr = c->Get(id, &val, &flags);
+        c->Release();
+        if (FAILED(hr)) return false;
+        info.canAuto = (caps & CameraControl_Flags_Auto) != 0;
+        info.isAuto = (flags & CameraControl_Flags_Auto) != 0;
+    } else {
+        IAMVideoProcAmp* a = nullptr;
+        if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&a)))) return false;
+        hr = a->GetRange(id, &mn, &mx, &st, &df, &caps);
+        if (SUCCEEDED(hr)) hr = a->Get(id, &val, &flags);
+        a->Release();
+        if (FAILED(hr)) return false;
+        info.canAuto = (caps & VideoProcAmp_Flags_Auto) != 0;
+        info.isAuto = (flags & VideoProcAmp_Flags_Auto) != 0;
+    }
+    if (mx <= mn) return false;
+    info.supported = true;
+    info.min = mn;
+    info.max = mx;
+    info.step = st > 0 ? st : 1;
+    info.def = df;
+    info.value = val;
+    return true;
+}
+
+bool Camera::SetControl(int p, long value, bool autoMode) {
+    if (!source_) return false;
+    bool camCtl;
+    long id;
+    if (!PropTarget(p, camCtl, id)) return false;
+    HRESULT hr;
+    if (camCtl) {
+        IAMCameraControl* c = nullptr;
+        if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&c)))) return false;
+        hr = c->Set(id, value, autoMode ? CameraControl_Flags_Auto : CameraControl_Flags_Manual);
+        c->Release();
+    } else {
+        IAMVideoProcAmp* a = nullptr;
+        if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&a)))) return false;
+        hr = a->Set(id, value, autoMode ? VideoProcAmp_Flags_Auto : VideoProcAmp_Flags_Manual);
+        a->Release();
+    }
+    return SUCCEEDED(hr);
+}
+
+void Camera::ShowDriverDialog(void* owner) {
+    if (!source_) return;
+    ISpecifyPropertyPages* pp = nullptr;
+    if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&pp)))) return;
+    CAUUID pages{};
+    if (SUCCEEDED(pp->GetPages(&pages)) && pages.cElems > 0) {
+        IUnknown* unk = source_;
+        OleCreatePropertyFrame(static_cast<HWND>(owner), 0, 0, L"Camera", 1, &unk, pages.cElems, pages.pElems, 0, 0,
+                               nullptr);
+        CoTaskMemFree(pages.pElems);
+    }
+    pp->Release();
 }
 
 void Camera::Close() {

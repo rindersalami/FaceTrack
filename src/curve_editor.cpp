@@ -125,7 +125,7 @@ void Paint(HWND h) {
         else swprintf_s(lbl, L"Head, max %.0f%ls  \x2192", mi, unit);
         RECT tl{p.left, p.bottom + 15, p.right, p.bottom + 30};
         DrawTextW(mem, lbl, -1, &tl, (flip ? DT_LEFT : DT_RIGHT) | DT_SINGLELINE);
-        swprintf_s(lbl, L"DCS, max %.0f%ls", mo, unit);
+        swprintf_s(lbl, L"View, max %.0f%ls", mo, unit);
         RECT to{p.left + 6, p.top + 2, p.right - 6, p.top + 18};
         SetTextColor(mem, ui::C.accentHover);
         DrawTextW(mem, lbl, -1, &to, (flip ? DT_RIGHT : DT_LEFT) | DT_SINGLELINE);
@@ -172,7 +172,7 @@ void Paint(HWND h) {
             ui::Dot(mem, x, y, kPointR + 2, ui::C.accent);
             ui::Dot(mem, x, y, kPointR - 1, ui::C.text);
             wchar_t v[96];
-            swprintf_s(v, L"Head %s%.1f%ls  \x2192  DCS %s%.1f%ls", d->neg ? L"\x2013" : L"", pt.in, unit,
+            swprintf_s(v, L"Head %s%.1f%ls  \x2192  View %s%.1f%ls", d->neg ? L"\x2013" : L"", pt.in, unit,
                        d->neg ? L"\x2013" : L"", pt.out, unit);
             HGDIOBJ of = SelectObject(mem, ui::fBold);
             SIZE sz{};

@@ -8,7 +8,10 @@ FaceTrack tracks your face with any webcam and DCS sees it as a TrackIR device.
 - Face tracking on the CPU (OpenSeeFace models via ONNX Runtime), 4 model sizes
 - Optional second tracker: opentrack's neuralnet head-pose model (direct head pose, steady at big turns) – the model files are not included, see below
 - Learns the shape of your face, ignores the chin while you talk, smooths more when the model is unsure
-- Built-in TrackIR interface (own `NPClient64.dll`), registers itself in DCS on start
+- Built-in TrackIR interface (own `NPClient.dll` / `NPClient64.dll`) and FreeTrack interface (`FreeTrackClient.dll` / `FreeTrackClient64.dll`), 32 and 64 bit, registered on start – works with DCS and other TrackIR / FreeTrack games; keys for ~60 encrypted TrackIR games from opentrack's game list
+- Shows which game is connected, and loads that game's profile automatically
+- Three filters: FaceTrack (One-Euro + anti-shake), Simple (one slider) and Accela (like opentrack); optional prediction; neck pivot (translation compensation)
+- Camera image settings (exposure, gain, brightness, contrast, anti-flicker …) with live picture
 - 250 Hz smooth output, landmark pre-filter, adaptive smoothing with reaction control and anti-shake when still
 - Response curves per axis (yaw, pitch, roll, X, Y, Z), separately for the - and + side or symmetric, invert, limits
 - Hotkeys for keyboard, mouse buttons and joystick / HOTAS – also while DCS is in the foreground

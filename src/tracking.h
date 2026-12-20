@@ -13,6 +13,7 @@
 #include "dcs_output.h"
 #include "face_tracker.h"
 #include "neural_tracker.h"
+#include "point_tracker.h"
 #include "pose.h"
 #include "settings.h"
 
@@ -23,6 +24,8 @@ struct TrackStats {
     double foundPct = 0;
     double gameReadsPerSec = 0;
     long gameId = 0;
+    double ftReadsPerSec = 0;  // FreeTrack-Spiele
+    long ftGameId = 0;
 };
 
 struct LiveState {
@@ -48,6 +51,12 @@ public:
     bool Start(const Settings& s, std::string& error);
     void Stop();
     bool Running() const { return thread_.joinable(); }
+    // Bildeinstellungen der laufenden Kamera
+    bool CamGet(int p, CamPropInfo& i) const { return Running() && cam_.GetControl(p, i); }
+    bool CamSet(int p, long v, bool a) { return Running() && cam_.SetControl(p, v, a); }
+    void CamDriverDialog(void* owner) {
+        if (Running()) cam_.ShowDriverDialog(owner);
+    }
 
     void UpdateSettings(const Settings& s);
     void RequestCenter() { centerRequest_ = true; }
@@ -71,6 +80,7 @@ private:
     FaceTracker tracker_;
     NeuralTracker neural_;   // Modell 4: opentrack-Neuralnet (nur wenn lokal vorhanden)
     bool useNeural_ = false;
+    bool usePoints_ = false;  // IR-Punkte statt Gesicht
     DcsOutput dcs_;
     std::thread thread_;
     std::thread outThread_;

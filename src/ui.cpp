@@ -98,6 +98,7 @@ struct Ctl {
     std::wstring text;
     bool hover = false, pressed = false, selected = false, on = false;
     int value = 50;
+    bool hideValue = false;  // Regler ohne Zahl rechts (Wert steht woanders)
     Hotkey key;
     bool capturing = false;
     bool dragging = false;
@@ -297,13 +298,13 @@ void PaintToggle(HDC dc, const RECT& rc, const Ctl& c) {
     ShadowText(dc, c.text, t, fText, C.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE, RGB(12, 12, 14));
 }
 
-RECT SliderTrack(const RECT& rc) {
-    const int valueW = S(34);
+RECT SliderTrack(const RECT& rc, bool hideValue = false) {
+    const int valueW = hideValue ? S(3) : S(34);
     return {S(13), rc.bottom / 2 - S(3), rc.right - valueW - S(10), rc.bottom / 2 + S(3)};
 }
 
 void PaintSlider(HDC dc, const RECT& rc, const Ctl& c) {
-    const RECT tr = SliderTrack(rc);
+    const RECT tr = SliderTrack(rc, c.hideValue);
     // vertiefte Rinne mit heller Unterkante
     RECT under{tr.left, tr.top + 1, tr.right, tr.bottom + 1};
     FillRound(dc, under, S(3), RGB(70, 71, 76), RGB(70, 71, 76));
@@ -318,6 +319,7 @@ void PaintSlider(HDC dc, const RECT& rc, const Ctl& c) {
     FillGradient(dc, knob, r, Mix(RGB(200, 201, 206), RGB(232, 233, 238), c.hov), Mix(RGB(110, 111, 118), RGB(140, 141, 148), c.hov),
                  RGB(14, 14, 16));
     if (c.foc > 0.01f) RingF(dc, static_cast<float>(x), cy, static_cast<float>(r + S(3)), Mix(C.card, C.focus, c.foc), 1.0f);
+    if (c.hideValue) return;
     RECT v{tr.right + S(8), 0, rc.right, rc.bottom};
     ShadowText(dc, std::to_wstring(c.value), v, fBold, C.text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, RGB(12, 12, 14));
 }
@@ -395,7 +397,7 @@ void SetSlider(HWND h, Ctl* c, int v) {
 void SliderFromMouse(HWND h, Ctl* c, int mx) {
     RECT rc;
     GetClientRect(h, &rc);
-    const RECT tr = SliderTrack(rc);
+    const RECT tr = SliderTrack(rc, c->hideValue);
     SetSlider(h, c, (mx - tr.left) * 100 / (std::max)(1, static_cast<int>(tr.right - tr.left)));
 }
 
@@ -807,6 +809,9 @@ void SliderSet(HWND s, int v) {
         c->value = (std::max)(0, (std::min)(100, v));
         InvalidateRect(s, nullptr, FALSE);
     }
+}
+void SliderHideValue(HWND s) {
+    if (Ctl* c = Get(s)) c->hideValue = true;
 }
 int SliderGet(HWND s) {
     const Ctl* c = Get(s);

@@ -38,6 +38,7 @@
 #include "profiles.h"
 #include "settings.h"
 #include "tracking.h"
+#include "game_data.h"
 #include "ui.h"
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -89,6 +90,20 @@ enum Id {
     IdSteady,
     IdReactRot,
     IdReactPos,
+    IdFilterMode,
+    IdSimple,
+    IdAccRot,
+    IdAccPos,
+    IdAccDz,
+    IdPredict,
+    IdNeck,
+    IdAutoProfile,
+    IdLeanView,
+    IdTracker,
+    IdPointModel,
+    IdPointThresh,
+    IdSteadyBack,
+    IdProfileGame,
     // Tasten
     IdKeyCenter = 260,
     IdKeyCenter2,
@@ -97,20 +112,26 @@ enum Id {
     IdJoyRescan,
     // Tray-Menü
     IdMenuOpen = 300,
+    IdCamSlider = 400,  // 400..407
+    IdCamAuto = 410,    // 410..417
+    IdCamPower = 420,
+    IdCamDefaults,
+    IdCamDriver,
+    IdImage,
     IdMenuSettings,
     IdMenuCenter,
     IdMenuFreeze,
     IdMenuExit,
 };
 
-enum Page { kPageAxes, kPageSmoothing, kPageHotkeys, kPageCamera, kPageProfiles, kNumPages };
-const wchar_t* kPageNames[kNumPages] = {L"Axes & curves", L"Smoothing", L"Hotkeys", L"Camera & model", L"Profiles"};
+enum Page { kPageAxes, kPageSmoothing, kPageHotkeys, kPageCamera, kPageImage, kPageProfiles, kNumPages };
+const wchar_t* kPageNames[kNumPages] = {L"Curves", L"Filter", L"Hotkeys", L"Camera", L"Image", L"Profiles"};
 
 constexpr UINT WM_APP_TRAY = WM_APP + 1;  // Nachrichten vom Tray-Symbol
 constexpr UINT WM_APP_SHOW = WM_APP + 2;  // zweiter Start: Fenster nach vorn holen
 constexpr UINT WM_APP_QUIT = WM_APP + 3;  // facetrack.exe --quit: laufendes FaceTrack beenden
 constexpr UINT_PTR kTimerRefresh = 1, kTimerSave = 2, kTimerEdit = 3, kTimerJoyScan = 4;
-constexpr int kMainW = 560, kMainH = 720;   // Hauptfenster (logische Pixel)
+constexpr int kMainW = 560, kMainH = 776;   // Hauptfenster (logische Pixel)
 constexpr int kSetW = 1100, kSetH = 760;     // Einstellungen
 const wchar_t kWindowClass[] = L"FaceTrackMain";
 const wchar_t kSettingsClass[] = L"FaceTrackSettings";
@@ -129,11 +150,10 @@ struct ModelInfo {
     const wchar_t* name;
 };
 const ModelInfo kModels[] = {
-    {0, L"Fast  · ~2 % CPU"},
-    {1, L"Balanced  · ~3 % CPU"},
-    {2, L"Accurate  · ~4.5 % CPU"},
-    {3, L"Very accurate  · ~5 % CPU"},
-    {4, L"Neuralnet (opentrack model) · direct head pose, steady at big turns"},
+    {0, L"Fast  \x00B7  ~2 % CPU"},
+    {1, L"Balanced  \x00B7  ~3 % CPU"},
+    {2, L"Accurate  \x00B7  ~4.5 % CPU"},
+    {3, L"Very accurate  \x00B7  ~5 % CPU"},
 };
 constexpr int kNumModels = sizeof(kModels) / sizeof(kModels[0]);
 
@@ -146,7 +166,17 @@ const Card kCards[] = {
     {{20, 72, 540, 532}, L"Camera"},
     {{20, 548, 540, 644}, L"Status"},
     {{20, 660, 540, 704}, nullptr},
+    {{20, 716, 540, 760}, nullptr},
 };
+
+// Tracker und die Filter, die dazu passen (Gesichtspunkte zittern zu stark für Progressive)
+const wchar_t* const kTrackerNames[] = {L"Face", L"Neural net", L"IR points"};
+const wchar_t* const kFilterNames[] = {L"Adaptive", L"Easy", L"Progressive"};
+std::vector<int> FiltersFor(int tracker) {
+    if (tracker == 2) return {2, 0};
+    if (tracker == 1) return {0, 1, 2};
+    return {0, 1};
+}
 const RECT kStatsRect = {20, 548, 540, 644};
 const RECT kHeaderRect = {0, 0, kMainW, 64};
 
@@ -157,6 +187,7 @@ constexpr int kGraphW = kR - kL - 176, kGraphH = 270;  // Kurven-Graphen
 constexpr int kGraphY[2] = {126, 406};                // - Seite, + Seite
 constexpr int kSideX = kL + kGraphW + 16;        // Spalte rechts neben den Graphen
 void ToggleTracking();  // Start / Stop (Knopf, Hotkey, Infobereich)
+void RefreshCamPage();
 void RefreshStatus();
 
 struct App {
@@ -171,6 +202,8 @@ struct App {
     LiveState live;
     int axis = kYaw;
     int page = kPageAxes;
+    HWND image = nullptr;            // Live-Bild auf der Seite "Image"
+    CamPropInfo cam[kNumCamProps];   // Bildeinstellungen der laufenden Kamera
     int tick = 0;
     bool loading = false;
     int pendingEdit = 0;        // Auswahlliste, in die gerade getippt wird
@@ -249,22 +282,38 @@ std::wstring JoyName(const GUID& gd) { return g.joy.Name(gd); }
 // ---------- DCS-Eintrag ----------
 
 // Prüft beim Start, ob FaceTrack als TrackIR-Schnittstelle eingetragen ist, und trägt es sonst ein.
+// TrackIR-Spiele (NPClient) und FreeTrack-Spiele (FreeTrackClient) finden FaceTrack über die Registry.
 void EnsureRegistered() {
     const std::wstring dir = ExeDir();
-    if (SamePath(ReadNpClientPath(), dir)) {
+    const bool npOk = SamePath(ReadNpClientPath(), dir), ftOk = SamePath(ReadFreeTrackPath(), dir);
+    if (npOk && ftOk) {
         g.registered = true;
-        g.regInfo = L"Registered in DCS";
+        g.regInfo = L"Registered for TrackIR and FreeTrack";
         return;
     }
     std::wstring prev;
     std::string err;
-    if (RegisterNpClient(dir, prev, err)) {
-        g.registered = SamePath(ReadNpClientPath(), dir);
-        g.regInfo = g.registered ? L"Registered – restart DCS" : L"Registration failed";
-    } else {
-        g.registered = false;
-        g.regInfo = L"Not registered: " + Widen(err);
+    bool ok = true;
+    if (!npOk) ok = RegisterNpClient(dir, prev, err) && ok;
+    if (!ftOk) ok = RegisterFreeTrack(dir, prev, err) && ok;
+    g.registered = SamePath(ReadNpClientPath(), dir) && SamePath(ReadFreeTrackPath(), dir);
+    if (g.registered)
+        g.regInfo = L"Registered \x2013 restart a running game";
+    else
+        g.regInfo = L"Not registered: " + Widen(err.empty() ? std::string("unknown error") : err);
+}
+
+// Name des Spiels, das gerade Kopfdaten abholt (leer: keins)
+std::wstring ConnectedGame(const TrackStats& s) {
+    if (s.gameReadsPerSec > 0.5) {
+        if (const GameInfo* gi = FindGame(static_cast<int>(s.gameId))) return Widen(gi->name);
+        return s.gameId ? L"TrackIR game #" + std::to_wstring(s.gameId) : L"TrackIR game";
     }
+    if (s.ftReadsPerSec > 0.5) {
+        if (const GameInfo* gi = FindGame(static_cast<int>(s.ftGameId))) return Widen(gi->name);
+        return L"FreeTrack game";
+    }
+    return L"";
 }
 
 // ---------- Tray-Symbol ----------
@@ -276,7 +325,7 @@ void TrayAdd() {
     n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     n.uCallbackMessage = WM_APP_TRAY;
     n.hIcon = g.iconSmall;
-    wcscpy_s(n.szTip, L"FaceTrack – head tracking for DCS");
+    wcscpy_s(n.szTip, L"FaceTrack \x2013 webcam head tracking");
     Shell_NotifyIconW(NIM_ADD, &n);
     n.uVersion = NOTIFYICON_VERSION_4;
     Shell_NotifyIconW(NIM_SETVERSION, &n);
@@ -306,6 +355,7 @@ void ShowMainWindow() {
 }
 
 void ShowPage(int p);
+void ShowFilterCtls();
 void ShowSettings(int page = -1) {
     if (!g.set) return;
     if (page >= 0) ShowPage(page);
@@ -507,6 +557,25 @@ void FillFov() {
     g.loading = false;
 }
 
+void FillFilters() {
+    HWND c = Ctl(IdFilterMode);
+    if (!c) return;
+    const bool was = g.loading;
+    g.loading = true;
+    SendMessageW(c, CB_RESETCONTENT, 0, 0);
+    const auto list = FiltersFor(g.s.tracker);
+    int sel = 0;
+    for (size_t i = 0; i < list.size(); ++i) {
+        std::wstring t = kFilterNames[list[i]];
+        if (i == 0) t += L" (recommended)";
+        const LRESULT k = SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.c_str()));
+        SendMessageW(c, CB_SETITEMDATA, k, list[i]);
+        if (list[i] == g.s.filterMode) sel = static_cast<int>(i);
+    }
+    SendMessageW(c, CB_SETCURSEL, sel, 0);
+    g.loading = was;
+}
+
 void FillModels() {
     HWND m = Ctl(IdModel);
     SendMessageW(m, CB_RESETCONTENT, 0, 0);
@@ -533,6 +602,20 @@ void LoadControls() {
     ui::SliderSet(Ctl(IdSteady), g.s.steady);
     ui::SliderSet(Ctl(IdReactRot), g.s.reactRot);
     ui::SliderSet(Ctl(IdReactPos), g.s.reactPos);
+    SendMessageW(Ctl(IdTracker), CB_SETCURSEL, g.s.tracker, 0);
+    FillFilters();
+    SendMessageW(Ctl(IdPointModel), CB_SETCURSEL, g.s.pointModel, 0);
+    ui::SliderSet(Ctl(IdPointThresh), g.s.pointThreshold);
+    ui::SliderSet(Ctl(IdSimple), g.s.simple);
+    ui::SliderSet(Ctl(IdAccRot), g.s.accRot);
+    ui::SliderSet(Ctl(IdAccPos), g.s.accPos);
+    ui::SliderSet(Ctl(IdAccDz), g.s.accDz);
+    ui::SliderSet(Ctl(IdPredict), g.s.predict);
+    ui::ToggleSet(Ctl(IdNeck), g.s.neck > 0);
+    ui::ToggleSet(Ctl(IdLeanView), g.s.leanFollowsView);
+    ui::ToggleSet(Ctl(IdSteadyBack), g.s.steadyBack);
+    ui::ToggleSet(Ctl(IdAutoProfile), g.s.autoProfile);
+    ShowFilterCtls();
     LoadKeys();
 
     HWND dev = Ctl(IdDevice);
@@ -598,6 +681,8 @@ void FillModes() {
 
 bool g_userStopped = false;  // per Stop angehalten: nicht von selbst wieder starten
 
+
+
 void RestartEngine() {
     g.engine.Stop();
     std::string err;
@@ -611,6 +696,7 @@ void RestartEngine() {
     g.zAvg = 0;
     g.zCount = 0;
     FillModes();
+    RefreshCamPage();
 }
 
 void ToggleTracking() {
@@ -696,6 +782,7 @@ void ApplyComboValue(int id, float v) {
 void KeepGlobal(Settings& n, const Settings& from) {
     n.compact = from.compact;
     n.trayHintShown = from.trayHintShown;
+    n.autoProfile = from.autoProfile;
     n.keyCenter = from.keyCenter;
     n.keyCenter2 = from.keyCenter2;
     n.keyToggle = from.keyToggle;
@@ -747,7 +834,7 @@ void SwitchProfile(const std::wstring& name) {
     Settings n;
     n.Load(ProfilePath(name));
     KeepGlobal(n, g.s);
-    const bool restart = n.device != g.s.device || n.model != g.s.model;
+    const bool restart = n.device != g.s.device || n.model != g.s.model || n.tracker != g.s.tracker;
     g.s = n;
     g.profile = name;
     g.engine.UpdateSettings(g.s);
@@ -765,6 +852,42 @@ std::wstring Stem(const std::wstring& path) {
 }
 
 HWND DialogOwner() { return g.set && IsWindowVisible(g.set) ? g.set : g.wnd; }
+
+// Spielname als Dateiname (ohne \ / : * ? " < > |)
+std::wstring SafeName(const std::wstring& n) {
+    std::wstring r;
+    for (wchar_t c : n) r.push_back(wcschr(L"\\/:*?\"<>|", c) ? L'-' : c);
+    while (!r.empty() && (r.back() == L' ' || r.back() == L'.')) r.pop_back();
+    return r;
+}
+
+// Aktuelle Einstellungen als Profil für das verbundene Spiel speichern und aktivieren
+void SaveProfileForGame() {
+    const std::wstring game = SafeName(ConnectedGame(g.live.stats));
+    HWND owner = g.set && IsWindowVisible(g.set) ? g.set : g.wnd;
+    if (game.empty()) {
+        MessageBoxW(owner, L"No game connected. Start the game first.", L"FaceTrack",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    SaveAll();
+    g.s.Save(ProfilePath(game));
+    g.profile = game;
+    SaveAll();
+    FillProfiles();
+    InvalidateRect(g.wnd, nullptr, FALSE);
+}
+
+// Verbindet sich ein Spiel mit eigenem Profil, dorthin wechseln (einmal pro Verbindung)
+void AutoProfileForGame() {
+    static std::wstring last;
+    const std::wstring game = SafeName(ConnectedGame(g.live.stats));
+    if (game == last) return;
+    last = game;
+    if (game.empty() || !g.s.autoProfile || _wcsicmp(game.c_str(), g.profile.c_str()) == 0) return;
+    if (GetFileAttributesW(ProfilePath(game).c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    SwitchProfile(game);
+}
 
 void SaveProfileAs() {
     wchar_t file[MAX_PATH] = {};
@@ -893,7 +1016,10 @@ void PaintPreview(HWND h) {
         }
         auto X = [&](float v) { return dx + static_cast<int>(v * scale); };
         auto Y = [&](float v) { return dy + static_cast<int>(v * scale); };
-        if (st.face.found && !st.face.hasLandmarks) {  // Neuralnet: Kopf-Rahmen
+        if (st.face.numPoints > 0) {  // IR-Punkte
+            for (int i = 0; i < st.face.numPoints; ++i)
+                ui::Dot(mem, X(st.face.px[i]), Y(st.face.py[i]), S(5), st.face.found ? ui::C.good : ui::C.warn);
+        } else if (st.face.found && !st.face.hasLandmarks) {  // Neuralnet: Kopf-Rahmen
             RECT br{X(st.face.cropX), Y(st.face.cropY), X(st.face.cropX + st.face.cropW), Y(st.face.cropY + st.face.cropH)};
             ui::StrokeRound(mem, br, S(4), st.face.confidence >= 0.5f ? ui::C.good : ui::C.warn, 2.0f);
         } else if (st.face.found) {
@@ -924,7 +1050,7 @@ void PaintPreview(HWND h) {
         tag = L"Frozen";
         tagCol = ui::C.accent;
     } else if (!st.face.found) {
-        tag = L"Looking for your face …";
+        tag = g.s.tracker == 2 ? L"Looking for the LEDs \x2026" : L"Looking for your face \x2026";
         tagCol = ui::C.warn;
     } else {
         tag = L"Tracking";
@@ -947,17 +1073,17 @@ void PaintPreview(HWND h) {
         ui::Text(mem, hint, hr, ui::fSmall, ui::C.dim, DT_CENTER | DT_WORDBREAK);
     };
     if (!g.engine.Running() && g_userStopped) {
-        EmptyState(L"Tracking is stopped", L"Press Start or your Start / stop hotkey to track again.");
+        EmptyState(L"Tracking stopped", L"Press Start or your hotkey.");
     } else if (!g.engine.Running()) {
         const std::wstring e = Widen(g.startError.empty() ? st.error : g.startError);
         if (e.empty()) {
-            EmptyState(L"Starting your camera …", L"This only takes a moment.");
+            EmptyState(L"Starting camera \x2026", L"");
         } else {
-            EmptyState(L"The camera isn\u2019t available",
-                       e + L"\nClose other apps that use it, or pick another camera in Settings \u203A Camera & model.");
+            EmptyState(L"Camera not available", e + L"\nClose other apps using it, or pick another camera in Settings.");
         }
     } else if (!st.face.found && !st.paused && (g.s.hideCamera || st.w == 0)) {
-        EmptyState(L"Can\u2019t see your face yet", L"Sit in front of the camera, with some light on your face.");
+        if (g.s.tracker == 2) EmptyState(L"No LEDs found", L"The camera needs to see exactly 3 bright points.");
+        else EmptyState(L"No face found", L"Sit in front of the camera with light on your face.");
     }
 
     // Kopfhaltung unten
@@ -984,6 +1110,180 @@ void PaintPreview(HWND h) {
 LRESULT CALLBACK PreviewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PAINT) {
         PaintPreview(h);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// ---------- Seite "Image": Bildeinstellungen der Kamera ----------
+
+constexpr int kImgX = kL, kImgY = 74, kImgW = 512, kImgH = 384;  // Live-Bild
+constexpr int kCamX = kL + 548, kCamRowY = 74, kCamRowH = 62;    // Regler rechts
+const wchar_t* const kCamNames[kNumCamProps] = {L"Exposure", L"Gain", L"Brightness", L"Contrast",
+                                                L"Gamma", L"Sharpness", L"Backlight compensation", L"Anti-flicker"};
+
+int CamToSlider(const CamPropInfo& i, long v) {
+    return static_cast<int>(std::lround(100.0 * (v - i.min) / static_cast<double>(i.max - i.min)));
+}
+long CamFromSlider(const CamPropInfo& i, int s) {
+    const double raw = i.min + s * (i.max - i.min) / 100.0;
+    long v = i.min + static_cast<long>(std::lround((raw - i.min) / i.step)) * i.step;
+    return (std::min)(i.max, (std::max)(i.min, v));
+}
+std::wstring CamValueText(int p, const CamPropInfo& i) {
+    if (p == kCamExposure && i.min < 0 && i.value <= 0)  // UVC: 2^Wert Sekunden
+        return L"1/" + std::to_wstring(1L << (std::min)(30L, -i.value)) + L" s";
+    if (p == kCamPowerLine) return i.value == 1 ? L"50 Hz" : i.value == 2 ? L"60 Hz" : i.value == 3 ? L"Auto" : L"Off";
+    return std::to_wstring(i.value);
+}
+
+// Werte aus der Kamera lesen, Regler setzen, nicht unterstützte ausblenden
+void RefreshCamPage() {
+    if (!g.set) return;
+    const bool onPage = g.page == kPageImage;
+    g.loading = true;
+    for (int p = 0; p < kNumCamProps; ++p) {
+        CamPropInfo& i = g.cam[p];
+        if (!g.engine.CamGet(p, i)) i = CamPropInfo{};
+        if (p == kCamPowerLine) {
+            HWND c = Ctl(IdCamPower);
+            SendMessageW(c, CB_RESETCONTENT, 0, 0);
+            if (i.supported) {
+                for (long v = i.min; v <= i.max; ++v) {
+                    CamPropInfo t = i;
+                    t.value = v;
+                    SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(CamValueText(p, t).c_str()));
+                }
+                SendMessageW(c, CB_SETCURSEL, static_cast<WPARAM>(i.value - i.min), 0);
+            }
+            if (onPage) ShowWindow(c, i.supported ? SW_SHOW : SW_HIDE);
+            continue;
+        }
+        HWND s = Ctl(IdCamSlider + p), a = Ctl(IdCamAuto + p);
+        if (i.supported) ui::SliderSet(s, CamToSlider(i, i.value));
+        ui::ToggleSet(a, i.isAuto);
+        if (onPage) {
+            ShowWindow(s, i.supported ? SW_SHOW : SW_HIDE);
+            ShowWindow(a, i.supported && i.canAuto ? SW_SHOW : SW_HIDE);
+        }
+        EnableWindow(s, !i.isAuto);
+    }
+    if (onPage) {
+        ShowWindow(Ctl(IdCamDefaults), g.engine.Running() ? SW_SHOW : SW_HIDE);
+        ShowWindow(Ctl(IdCamDriver), g.engine.Running() ? SW_SHOW : SW_HIDE);
+    }
+    g.loading = false;
+    InvalidateRect(g.set, nullptr, FALSE);
+}
+
+// Wert an die Kamera geben und im Profil merken
+void SetCam(int p, long v, bool autoMode) {
+    if (!g.engine.CamSet(p, v, autoMode)) {
+        RefreshCamPage();
+        return;
+    }
+    g.s.camSet[p] = true;
+    g.s.camValue[p] = static_cast<int>(v);
+    g.s.camAuto[p] = autoMode;
+    SettingsChanged();
+    RefreshCamPage();
+}
+
+void CamDefaults() {
+    for (int p = 0; p < kNumCamProps; ++p) {
+        const CamPropInfo& i = g.cam[p];
+        if (i.supported) g.engine.CamSet(p, i.def, i.canAuto && p == kCamExposure);
+        g.s.camSet[p] = false;
+    }
+    SettingsChanged();
+    RefreshCamPage();
+}
+
+void PaintImage(HWND h) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    HBRUSH bg = CreateSolidBrush(ui::C.preview);
+    FillRect(mem, &rc, bg);
+    DeleteObject(bg);
+    SetBkMode(mem, TRANSPARENT);
+    const LiveState& st = g.live;
+    const uint32_t w = st.w, hh = st.h;
+    if (g.engine.Running() && w && hh && st.gray.size() >= static_cast<size_t>(w) * hh) {
+        const double scale = (std::min)(static_cast<double>(rc.right) / w, static_cast<double>(rc.bottom) / hh);
+        const int dw = static_cast<int>(w * scale), dh = static_cast<int>(hh * scale);
+        const int dx = (rc.right - dw) / 2, dy = (rc.bottom - dh) / 2;
+        static GrayBitmapInfo bi = [] {
+            GrayBitmapInfo b{};
+            for (int i = 0; i < 256; ++i) b.pal[i].rgbRed = b.pal[i].rgbGreen = b.pal[i].rgbBlue = static_cast<BYTE>(i);
+            return b;
+        }();
+        bi.hdr.biSize = sizeof(BITMAPINFOHEADER);
+        bi.hdr.biWidth = static_cast<LONG>(w);
+        bi.hdr.biHeight = -static_cast<LONG>(hh);
+        bi.hdr.biPlanes = 1;
+        bi.hdr.biBitCount = 8;
+        bi.hdr.biCompression = BI_RGB;
+        bi.hdr.biClrUsed = 256;
+        SetStretchBltMode(mem, HALFTONE);
+        const uint8_t* px = st.gray.data();
+        static std::vector<uint8_t> padded;
+        if (w % 4) {
+            const size_t stride = (w + 3) & ~3u;
+            padded.resize(stride * hh);
+            for (uint32_t y = 0; y < hh; ++y) std::memcpy(&padded[y * stride], &st.gray[static_cast<size_t>(y) * w], w);
+            px = padded.data();
+        }
+        StretchDIBits(mem, dx, dy, dw, dh, 0, 0, static_cast<int>(w), static_cast<int>(hh), px,
+                      reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, SRCCOPY);
+        // Belichtung beurteilen: Mittelwert, zu dunkel / zu hell
+        uint64_t sum = 0;
+        size_t dark = 0, bright = 0;
+        const size_t n = static_cast<size_t>(w) * hh;
+        for (size_t i = 0; i < n; i += 3) {
+            const uint8_t v = st.gray[i];
+            sum += v;
+            dark += v < 16;
+            bright += v > 245;
+        }
+        const size_t cnt = (n + 2) / 3;
+        const int avg = static_cast<int>(sum / cnt);
+        const int dPct = static_cast<int>(100 * dark / cnt), bPct = static_cast<int>(100 * bright / cnt);
+        const bool good = avg >= 70 && avg <= 180 && dPct < 15 && bPct < 5;
+        wchar_t t[160];
+        swprintf_s(t, L"Brightness %d / 255   \x00B7   too dark %d %%   \x00B7   too bright %d %%   \x2013   %s", avg, dPct, bPct,
+                   good ? L"looks good" : avg < 70 ? L"too dark" : avg > 180 ? L"too bright" : L"uneven light");
+        RECT band{0, rc.bottom - S(28), rc.right, rc.bottom};
+        ui::FillRoundAlpha(mem, band, 0, RGB(0, 0, 0), 170);
+        RECT tr{band.left + S(10), band.top, band.right - S(10), band.bottom};
+        ui::Text(mem, t, tr, ui::fSmall, good ? ui::C.good : ui::C.warn, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        for (int i = 0; i < st.face.numPoints; ++i)
+            ui::Dot(mem, dx + static_cast<int>(st.face.px[i] * scale), dy + static_cast<int>(st.face.py[i] * scale), S(5),
+                    st.face.found ? ui::C.good : ui::C.warn);
+        if (st.face.found && st.face.hasLandmarks) {
+            for (const auto& l : st.face.lm)
+                ui::Dot(mem, dx + static_cast<int>(l.x * scale), dy + static_cast<int>(l.y * scale), S(2),
+                        l.conf >= 0.5f ? ui::C.good : ui::C.warn);
+        }
+    } else {
+        ui::Text(mem, g.engine.Running() ? L"Waiting for the camera \x2026" : L"Start tracking to see the image.",
+                 rc, ui::fText, ui::C.dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
+LRESULT CALLBACK ImageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PaintImage(h);
         return 0;
     }
     if (msg == WM_ERASEBKGND) return 1;
@@ -1071,18 +1371,18 @@ void PaintMain(HWND h) {
         RECT tr{S(70), S(12), S(320), S(42)};
         ui::Text(mem, L"FaceTrack", tr, ui::fTitle, ui::C.text, DT_LEFT | DT_SINGLELINE);
         RECT sr{S(71), S(40), S(320), S(58)};
-        ui::Text(mem, L"Head tracking for DCS", sr, ui::fSmall, ui::C.dim, DT_LEFT | DT_SINGLELINE);
+        ui::Text(mem, L"Webcam head tracking", sr, ui::fSmall, ui::C.dim, DT_LEFT | DT_SINGLELINE);
     }
 
     const LiveState& st = g.live;
     const TrackStats& s = st.stats;
     int right = S(kMainW - 20);
-    if (s.gameReadsPerSec > 0.5) {
-        wchar_t b[64];
-        swprintf_s(b, L"DCS  ·  %.0f/s", s.gameReadsPerSec);
+    const std::wstring game = ConnectedGame(s);
+    if (!game.empty()) {
+        std::wstring b = game.size() > 22 ? game.substr(0, 21) + L"\x2026" : game;
         HeaderPill(mem, right, b, ui::C.good);
     } else {
-        HeaderPill(mem, right, L"Waiting for DCS", ui::C.dim);
+        HeaderPill(mem, right, L"No game connected", ui::C.dim);
     }
     HeaderPill(mem, right, g.registered ? L"Registered" : L"Not registered", g.registered ? ui::C.good : ui::C.bad);
 
@@ -1108,14 +1408,16 @@ void PaintMain(HWND h) {
         swprintf_s(v[3], L"%.0f %%", run ? s.foundPct : 0.0);
         if (st.raw.valid) swprintf_s(v[4], L"%.0f cm", st.raw.z);
         else swprintf_s(v[4], L"–");
-        const wchar_t* labels[5] = {L"Frames / s", L"CPU total", L"AI per frame", L"Face found", L"Distance"};
+        const wchar_t* labels[5] = {L"FPS", L"CPU", L"Model", L"Found", L"Distance"};
         const bool lowFps = run && s.fps < 20, lowFace = run && s.foundPct < 90;
         const bool low[5] = {lowFps, false, false, lowFace, false};
         for (int i = 0; i < 5; ++i) Tile(mem, 36 + i * 98, 582, 90, v[i], labels[i], low[i] ? ui::C.warn : ui::C.text, low[i]);
     }
 
     // Profil-Leiste
-    ui::Caption(mem, L"Profile", RECT{S(36), S(668), S(110), S(696)}, ui::C.text);
+    ui::Caption(mem, L"Tracker", RECT{S(36), S(668), S(110), S(696)}, ui::C.text);
+    ui::Caption(mem, L"Filter", RECT{S(298), S(668), S(352), S(696)}, ui::C.text);
+    ui::Caption(mem, L"Profile", RECT{S(36), S(724), S(110), S(752)}, ui::C.text);
 }
 
 void RefreshStatus() {
@@ -1142,8 +1444,11 @@ void CreateMainControls() {
     ui::Button(g.wnd, IdCenter, L"Center", 298, 487, 110, 32, ui::kPrimary);
     ui::Button(g.wnd, IdPause, L"Stop", 414, 487, 110, 32);
 
-    ui::Combo(g.wnd, IdProfile, 112, 667, 260, 30);
-    ui::Button(g.wnd, IdOpenSettings, L"Settings  \u203A", 384, 666, 140, 32);
+    ui::Combo(g.wnd, IdTracker, 112, 667, 170, 30);
+    ui::Combo(g.wnd, IdFilterMode, 352, 667, 172, 30);
+    for (const wchar_t* t : kTrackerNames) SendMessageW(Ctl(IdTracker), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+    ui::Combo(g.wnd, IdProfile, 112, 723, 260, 30);
+    ui::Button(g.wnd, IdOpenSettings, L"Settings  \u203A", 384, 722, 140, 32);
 }
 
 // ---------- Einstellungsfenster ----------
@@ -1152,6 +1457,8 @@ void ShowPage(int p) {
     g.page = p;
     for (int i = 0; i < kNumPages; ++i) ui::ButtonSetSelected(Ctl(IdNavFirst + i), i == p);
     for (const auto& [page, h] : g.pageCtls) ShowWindow(h, page == p ? SW_SHOW : SW_HIDE);
+    if (p == kPageImage) RefreshCamPage();
+    ShowFilterCtls();
     InvalidateRect(g.set, nullptr, FALSE);
 }
 
@@ -1162,7 +1469,7 @@ void PaintSettings(HWND h) {
     RECT panel{S(8), S(kTabsBottom) - 1, cv.rc.right - S(8), cv.rc.bottom - S(8)};
     ui::Panel(mem, panel, nullptr);
     RECT saved{S(kR - 260), S(10), S(kR), S(42)};
-    ui::Text(mem, L"Changes are saved automatically", saved, ui::fSmall, ui::C.dim, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    ui::Text(mem, L"Saved automatically", saved, ui::fSmall, ui::C.dim, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     // Seitentitel
 
@@ -1170,86 +1477,122 @@ void PaintSettings(HWND h) {
         case kPageAxes: {
             const AxisSettings& d = Defaults().axis[g.axis];
             const wchar_t* unit = IsRotation(g.axis) ? L"°" : L" cm";
-            Para(mem, kL, 58, kR - kL, 20, L"Head movement (bottom) to view in DCS (up), separately for the \u2013 and + side.");
+            Para(mem, kL, 58, kR - kL, 20, L"Bottom: your head.  Left: the view in the game.");
             for (int side = 0; side < 2; ++side) {
                 const int y = kGraphY[side];
                 Label(mem, kSideX, y + 12, kR - kSideX, L"Max. head");
                 Label(mem, kSideX, y + 66, kR - kSideX, L"default " + Num(d.maxIn) + unit);
-                Label(mem, kSideX, y + 94, kR - kSideX, L"Max. DCS");
+                Label(mem, kSideX, y + 94, kR - kSideX, L"Max. view");
                 Label(mem, kSideX, y + 148, kR - kSideX, L"default " + Num(d.maxOut) + unit);
             }
             Para(mem, kL + 400, kGraphY[1] + kGraphH + 16, kR - kL - 620, 36,
-                 L"Left click: add or drag a point.  Right click: delete it.\n"
-                 L"Green = where your head is now.");
+                 L"Click: add or move a point.  Right-click: delete.\nGreen: your head now.");
             break;
         }
-        case kPageSmoothing:
-            Para(mem, kL, 58, kR - kL, 20, L"Calm when you hold still, direct when you move.");
-            Cap(mem, kL, 84, 400, L"Smoothing rotation");
-            Para(mem, kL, 136, kR - kL, 20, L"How calm turning and nodding look. Right = calmer, a little more delay.");
-            Cap(mem, kL, 168, 400, L"Reaction rotation");
-            Para(mem, kL, 220, kR - kL, 20, L"How directly fast turns come through. Right = more direct, left = softer.");
-            Cap(mem, kL, 252, 400, L"Smoothing position");
-            Para(mem, kL, 304, kR - kL, 20, L"The same for leaning (X / Y / Z).");
-            Cap(mem, kL, 336, 400, L"Reaction position");
-            Para(mem, kL, 388, kR - kL, 20, L"How directly fast leaning comes through.");
-            Cap(mem, kL, 420, 400, L"Anti-shake when still");
-            Para(mem, kL, 472, kR - kL, 60,
-                 L"While you hold your head still, a soft dead zone swallows small shakes and jitter. "
-                 L"It shrinks as soon as you move, so looking around stays direct. Right = steadier view.");
+        case kPageSmoothing: {
+            Cap(mem, kL, 58, 400, kFilterNames[g.s.filterMode]);
+            static const wchar_t* kModeInfo[] = {
+                L"Steady when still, direct when moving.", L"Adaptive with one slider.",
+                L"Small moves slowed a lot, big moves fast."};
+            Para(mem, kL, 84, kR - kL, 20, std::wstring(kModeInfo[g.s.filterMode]) + L"  Change it in the main window.");
+            struct Row {
+                const wchar_t* cap;
+                const wchar_t* info;
+            };
+            static const Row kFt[] = {
+                {L"Rotation", L"Right = calmer, a bit more delay."},
+                {L"Position", L"Right = calmer leaning."},
+                {L"Reaction", L"Right = fast moves come through more directly."},
+                {L"Steady when still", L"Right = less shake while you hold still."}};
+            static const Row kSimple[] = {{L"Smoothing", L"Left = direct, right = calm."}};
+            static const Row kAcc[] = {
+                {L"Rotation", L"Right = calmer."},
+                {L"Position", L"Right = calmer."},
+                {L"Dead zone", L"Smaller moves are ignored."}};
+            const Row* rows = g.s.filterMode == 1 ? kSimple : g.s.filterMode == 2 ? kAcc : kFt;
+            const int n = g.s.filterMode == 1 ? 1 : g.s.filterMode == 2 ? 3 : 4;
+            for (int i = 0; i < n; ++i) {
+                Cap(mem, kL, 130 + i * 74, 400, rows[i].cap);
+                Para(mem, kL, 182 + i * 74, kR - kL, 20, rows[i].info);
+            }
+            Cap(mem, kL, 516, 400, L"Prediction");
+            Para(mem, kL, 568, kR - kL, 20,
+                 L"Hides camera delay.  0 = off, too high overshoots.");
+            Para(mem, 300, 607, kR - 300, 20, L"Turning your head no longer moves the view sideways.");
+            Para(mem, 300, 657, kR - 300, 20, L"Leaning moves the view in the direction you look in the game.");
+            Para(mem, 300, 707, kR - 300, 20, L"Leaning fades out when you look far behind.");
             break;
+        }
         case kPageHotkeys: {
-            Para(mem, kL, 58, kR - kL, 20, L"Work while DCS is in the foreground. Two bindings per action.");
+            Para(mem, kL, 58, kR - kL, 20, L"Also work while a game is in front.");
             Cap(mem, kL, 92, 300, L"Center view");
             Cap(mem, kL, 186, 300, L"Start / stop tracking");
-            Label(mem, kL, 116, 200, L"Binding 1");
-            Label(mem, 504, 116, 200, L"Binding 2");
-            Label(mem, kL, 210, 200, L"Binding 1");
-            Label(mem, 504, 210, 200, L"Binding 2");
+            Label(mem, kL, 116, 200, L"Key 1");
+            Label(mem, 504, 116, 200, L"Key 2");
+            Label(mem, kL, 210, 200, L"Key 1");
+            Label(mem, 504, 210, 200, L"Key 2");
             Para(mem, kL, 284, kR - kL, 60,
-                 L"Click a box, then press a key (with Ctrl / Shift / Alt if you like), a mouse button "
-                 L"(middle or side buttons) or any joystick / HOTAS / gamepad button.  Del clears, Esc cancels.");
-            Cap(mem, kL, 356, 300, L"Joysticks found");
+                 L"Click a box, then press a key, mouse button or joystick button.  Del: clear.  Esc: cancel.");
+            Cap(mem, kL, 356, 300, L"Joysticks");
             std::wstring list;
             for (const auto& n : g.joy.Names()) list += L"\u2022  " + n + L"\n";
-            if (list.empty()) list = L"No joystick, HOTAS or gamepad connected.";
+            if (list.empty()) list = L"None connected.";
             Para(mem, kL, 380, 380, 200, list);
             break;
         }
         case kPageCamera:
-            Para(mem, kL, 58, kR - kL, 20, L"Which webcam, picture mode and tracking model to use.");
             Cap(mem, kL, 86, 300, L"Camera");
-            Cap(mem, kL, 150, 300, L"Resolution & frame rate");
-            Para(mem, kL, 206, kR - kL, 36,
-                 L"60 fps feels smoother and quicker, but needs about twice the CPU for tracking. "
-                 L"A higher resolution only helps if you sit far away from the camera.");
-            Cap(mem, kL, 250, 300, L"Tracking model");
-            Para(mem, kL, 306, kR - kL, 20, L"Higher = more accurate and steadier, but a bit more CPU.  Default: 1 – Balanced.");
-            Cap(mem, kL, 344, 300, L"Field of view of your webcam");
+            Cap(mem, kL, 150, 300, L"Resolution");
+            Para(mem, kL, 206, kR - kL, 20, L"60 fps: smoother, about twice the CPU.");
+            if (g.s.tracker == 2) {
+                Cap(mem, kL, 250, 300, L"IR model");
+                Cap(mem, 360, 250, 300, L"Threshold");
+                Para(mem, kL, 306, kR - kL, 20, L"Lower the exposure until only the LEDs are bright, then raise the threshold.");
+            } else if (g.s.tracker == 1) {
+                Cap(mem, kL, 250, 300, L"Model");
+                Para(mem, kL, 276, kR - kL, 20, L"Neural net: no options.");
+            } else {
+                Cap(mem, kL, 250, 300, L"Model");
+                Para(mem, kL, 306, kR - kL, 20, L"Higher = steadier, a bit more CPU.");
+            }
+            Cap(mem, kL, 344, 300, L"Field of view");
             Label(mem, kL, 370, 130, L"Angle");
-            Label(mem, 372, 370, 200, L"Your eyes to the camera");
+            Label(mem, 372, 370, 200, L"Distance to camera");
             Label(mem, kL, 424, 130, L"default " + Num(kDefaultFov) + L"°");
-            Para(mem, kL, 470, kR - kL, 120,
-                 L"FaceTrack uses the viewing angle of your webcam to judge how far away you sit; it mainly affects "
-                 L"leaning (X / Y / Z).  Easiest: sit normally, measure the distance from the camera to your eyes, "
-                 L"enter it and click Calibrate.  FaceTrack then works out the angle for you.  "
-                 L"Calibrate again after changing the resolution.");
-            Cap(mem, kL, 574, 300, L"opentrack (optional)");
+            Para(mem, kL, 470, kR - kL, 40,
+                 L"Sit normally, enter your distance to the camera and click Calibrate.  Again after changing the resolution.");
+            Cap(mem, kL, 574, 300, L"UDP output");
             Label(mem, 372, 580, 200, L"Port");
-            Para(mem, kL, 640, kR - kL, 60,
-                 L"DCS keeps getting FaceTrack directly.  If you also use opentrack (e.g. for other games), set its input "
-                 L"to \x201CUDP over network\x201D with the same port.  It gets your smoothed head movement without "
-                 L"FaceTrack's curves.");
+            Para(mem, kL, 640, kR - kL, 20, L"Sends your head movement to other programs on this PC.");
             break;
+        case kPageImage: {
+            Para(mem, kL, 50, kR - kL, 20, L"Even light on your face gives the calmest tracking.");
+            if (!g.engine.Running()) break;
+            for (int p = 0; p < kNumCamProps; ++p) {
+                const int y = kCamRowY + p * kCamRowH;
+                const CamPropInfo& i = g.cam[p];
+                Cap(mem, kCamX, y, 300, kCamNames[p]);
+                RECT vr{S(kCamX + 300), S(y), S(kCamX + 380), S(y + 20)};
+                if (i.supported)
+                    ui::Text(mem, i.isAuto ? L"auto" : CamValueText(p, i), vr, ui::fBold, ui::C.text,
+                             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                else
+                    Label(mem, kCamX, y + 26, 380, L"not available");
+            }
+            Para(mem, kImgX, kImgY + kImgH + 16, kImgW, 200,
+                 L"Tips:  Light from the front.  Exposure: auto off and short, raise Gain instead.  "
+                 L"Anti-flicker: 50 Hz in Europe.");
+            break;
+        }
         case kPageProfiles: {
-            Para(mem, kL, 58, kR - kL, 20, L"Switch profiles in the main window.");
             Cap(mem, kL, 92, 300, L"Active profile");
             RECT pn{S(kL), S(112), S(kR), S(140)};
             ui::Text(mem, g.profile, pn, ui::fValue, ui::C.accent, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            Para(mem, kL, 206, kR - kL, 100,
-                 L"Profiles are .ini files in " + ProfilesDir() +
-                     L". Axes, curves, smoothing and camera are saved to the active profile automatically.\n\n"
-                     L"Hotkeys are the same for every profile; they are stored in settings.ini next to facetrack.exe.");
+            Para(mem, kL, 206, kR - kL, 40, L"Folder: " + ProfilesDir() + L"\nHotkeys apply to all profiles.");
+            Cap(mem, kL, 306, 400, L"Profile per game");
+            Para(mem, kL, 366, kR - kL, 20, L"Uses the profile named like the game, e.g. \x201C" +
+                     (ConnectedGame(g.live.stats).empty() ? std::wstring(L"DCS World") : SafeName(ConnectedGame(g.live.stats))) +
+                     L"\x201D.");
             break;
         }
     }
@@ -1263,7 +1606,7 @@ HWND OnPage(int page, HWND h) {
 void CreateSettingsControls() {
     HWND w = g.set;
     for (int i = 0; i < kNumPages; ++i)
-        ui::Button(w, IdNavFirst + i, kPageNames[i], 14 + i * 142, 12, 140, 34, ui::kTab);
+        ui::Button(w, IdNavFirst + i, kPageNames[i], 14 + i * 132, 12, 130, 34, ui::kTab);
 
     // Achsen
     for (int i = 0; i < kNumAxes; ++i)
@@ -1284,11 +1627,17 @@ void CreateSettingsControls() {
     OnPage(kPageAxes, ui::Button(w, IdResetAxis, L"Default", kR - 96, rowY - 1, 96, 32));
 
     // Glättung
-    OnPage(kPageSmoothing, ui::Slider(w, IdSmoothRot, kL, 106, kR - kL, 30));
-    OnPage(kPageSmoothing, ui::Slider(w, IdReactRot, kL, 190, kR - kL, 30));
-    OnPage(kPageSmoothing, ui::Slider(w, IdSmoothPos, kL, 274, kR - kL, 30));
-    OnPage(kPageSmoothing, ui::Slider(w, IdReactPos, kL, 358, kR - kL, 30));
-    OnPage(kPageSmoothing, ui::Slider(w, IdSteady, kL, 442, kR - kL, 30));
+    {
+        const int ft[] = {IdSmoothRot, IdSmoothPos, IdReactRot, IdSteady};
+        for (int i = 0; i < 4; ++i) OnPage(kPageSmoothing, ui::Slider(w, ft[i], kL, 152 + i * 74, kR - kL, 30));
+        OnPage(kPageSmoothing, ui::Slider(w, IdSimple, kL, 152, kR - kL, 30));
+        const int ac[] = {IdAccRot, IdAccPos, IdAccDz};
+        for (int i = 0; i < 3; ++i) OnPage(kPageSmoothing, ui::Slider(w, ac[i], kL, 152 + i * 74, kR - kL, 30));
+        OnPage(kPageSmoothing, ui::Slider(w, IdPredict, kL, 538, kR - kL, 30));
+        OnPage(kPageSmoothing, ui::Toggle(w, IdNeck, L"Neck pivot", kL, 602, 200, 30));
+    OnPage(kPageSmoothing, ui::Toggle(w, IdLeanView, L"Lean follows view", kL, 652, 220, 30));
+    OnPage(kPageSmoothing, ui::Toggle(w, IdSteadyBack, L"Steady when looking back", kL, 702, 260, 30));
+    }
 
     // Tasten
     OnPage(kPageHotkeys, ui::KeyBox(w, IdKeyCenter, kL, 134, 264, 32));
@@ -1301,25 +1650,108 @@ void CreateSettingsControls() {
     OnPage(kPageCamera, ui::Combo(w, IdDevice, kL, 106, kR - kL, 30));
     OnPage(kPageCamera, ui::Combo(w, IdCamMode, kL, 170, kR - kL, 30));
     OnPage(kPageCamera, ui::Combo(w, IdModel, kL, 270, kR - kL, 30));
+    {
+        HWND pm = OnPage(kPageCamera, ui::Combo(w, IdPointModel, kL, 270, 300, 30));
+        for (const wchar_t* t : {L"Clip  \x00B7  3 LEDs on the side", L"Cap  \x00B7  3 LEDs on the peak"})
+            SendMessageW(pm, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+        OnPage(kPageCamera, ui::Slider(w, IdPointThresh, 360, 270, kR - 360, 30));
+    }
     OnPage(kPageCamera, ui::Combo(w, IdFov, kL, 390, 120, 30, true));
     HWND dist = OnPage(kPageCamera, ui::Combo(w, IdCalibDist, 372, 390, 120, 30, true));
     for (int cm = 40; cm <= 120; cm += 10)
         SendMessageW(dist, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((std::to_wstring(cm) + L" cm").c_str()));
     SendMessageW(dist, CB_SETCURSEL, 3, 0);  // 70 cm
     OnPage(kPageCamera, ui::Button(w, IdCalibrate, L"Calibrate", 504, 389, 130, 32, ui::kPrimary));
-    OnPage(kPageCamera, ui::Toggle(w, IdUdpOut, L"Also send to opentrack (UDP)", kL, 600, 260, 30));
+    OnPage(kPageCamera, ui::Toggle(w, IdUdpOut, L"Send via UDP", kL, 600, 260, 30));
     OnPage(kPageCamera, ui::Combo(w, IdUdpPort, 372, 600, 120, 30, true));
 
+    // Bild
+    {
+        WNDCLASSW ic{};
+        ic.lpfnWndProc = ImageProc;
+        ic.hInstance = g.inst;
+        ic.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        ic.lpszClassName = L"FaceTrackImage";
+        RegisterClassW(&ic);
+        g.image = OnPage(kPageImage, CreateWindowExW(0, L"FaceTrackImage", L"", WS_CHILD, S(kImgX), S(kImgY), S(kImgW), S(kImgH), w,
+                                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(IdImage)), g.inst, nullptr));
+        for (int p = 0; p < kNumCamProps; ++p) {
+            const int y = kCamRowY + p * kCamRowH + 22;
+            if (p == kCamPowerLine) {
+                OnPage(kPageImage, ui::Combo(w, IdCamPower, kCamX, y, 200, 30));
+                continue;
+            }
+            ui::SliderHideValue(OnPage(kPageImage, ui::Slider(w, IdCamSlider + p, kCamX, y, 380, 30)));
+            OnPage(kPageImage, ui::Toggle(w, IdCamAuto + p, L"Auto", kCamX + 396, y, 100, 30));
+        }
+        const int by = kCamRowY + kNumCamProps * kCamRowH + 8;
+        OnPage(kPageImage, ui::Button(w, IdCamDefaults, L"Camera defaults", kCamX, by, 170, 32));
+        OnPage(kPageImage, ui::Button(w, IdCamDriver, L"More camera settings \x2026", kCamX + 180, by, 220, 32));
+    }
+
     // Profile
-    OnPage(kPageProfiles, ui::Button(w, IdProfileSave, L"Save as …", kL, 154, 170, 34));
+    OnPage(kPageProfiles, ui::Button(w, IdProfileSave, L"Save as \x2026", kL, 154, 170, 34));
     // opentrack-Import vorerst ausgeblendet (Funktion bleibt im Code)
     OnPage(kPageProfiles, ui::Button(w, IdProfileFolder, L"Open folder", kL + 180, 154, 170, 34));
+    OnPage(kPageProfiles,
+           ui::Toggle(w, IdAutoProfile, L"Switch automatically", kL, 330, 400, 30));
+    OnPage(kPageProfiles, ui::Button(w, IdProfileGame, L"Save for connected game", kL, 410, 260, 34));
+}
+
+// Nur die Regler der gewählten Filterart zeigen
+void ShowFilterCtls() {
+    if (!g.set) return;
+    const bool on = g.page == kPageSmoothing;
+    const int m = g.s.filterMode;
+    ShowWindow(Ctl(IdReactPos), SW_HIDE);  // eine "Reaction" für Drehung und Position
+    const bool cam = g.page == kPageCamera;
+    ShowWindow(Ctl(IdModel), cam && g.s.tracker == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(Ctl(IdPointModel), cam && g.s.tracker == 2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(Ctl(IdPointThresh), cam && g.s.tracker == 2 ? SW_SHOW : SW_HIDE);
+    for (int id : {IdSmoothRot, IdReactRot, IdSmoothPos, IdSteady})
+        ShowWindow(Ctl(id), on && m == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(Ctl(IdSimple), on && m == 1 ? SW_SHOW : SW_HIDE);
+    for (int id : {IdAccRot, IdAccPos, IdAccDz}) ShowWindow(Ctl(id), on && m == 2 ? SW_SHOW : SW_HIDE);
 }
 
 // ---------- Befehle ----------
 
 void OnCommand(int id, int code) {
     if (g.loading) return;
+    if (id >= IdCamSlider && id < IdCamSlider + kNumCamProps && code == ui::kSliderChanged) {
+        const int p = id - IdCamSlider;
+        if (g.cam[p].supported) SetCam(p, CamFromSlider(g.cam[p], ui::SliderGet(Ctl(id))), false);
+        return;
+    }
+    if (id >= IdCamAuto && id < IdCamAuto + kNumCamProps && code == BN_CLICKED) {
+        const int p = id - IdCamAuto;
+        if (g.cam[p].supported) SetCam(p, g.cam[p].value, ui::ToggleGet(Ctl(id)));
+        return;
+    }
+    if (id == IdCamPower && code == CBN_SELCHANGE) {
+        const int sel = static_cast<int>(SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0));
+        if (sel >= 0 && g.cam[kCamPowerLine].supported) SetCam(kCamPowerLine, g.cam[kCamPowerLine].min + sel, false);
+        return;
+    }
+    if (id == IdCamDefaults && code == BN_CLICKED) {
+        CamDefaults();
+        return;
+    }
+    if (id == IdCamDriver && code == BN_CLICKED) {
+        g.engine.CamDriverDialog(g.set);
+        // was im Treiber-Fenster geändert wurde, ins Profil übernehmen
+        for (int p = 0; p < kNumCamProps; ++p) {
+            CamPropInfo i;
+            if (g.engine.CamGet(p, i) && (i.value != g.cam[p].value || i.isAuto != g.cam[p].isAuto)) {
+                g.s.camSet[p] = true;
+                g.s.camValue[p] = static_cast<int>(i.value);
+                g.s.camAuto[p] = i.isAuto;
+            }
+        }
+        SettingsChanged();
+        RefreshCamPage();
+        return;
+    }
     if (id >= IdAxisFirst && id < IdAxisFirst + kNumAxes && code == BN_CLICKED) {
         ShowAxis(id - IdAxisFirst);
         return;
@@ -1349,6 +1781,84 @@ void OnCommand(int id, int code) {
             break;
         case IdProfileFolder:
             ShellExecuteW(g.set, L"open", ProfilesDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case IdTracker:
+            if (code == CBN_SELCHANGE) {
+                const int sel = static_cast<int>(SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0));
+                if (sel == 1 && !ModelInstalled(4)) {
+                    MessageBoxW(DialogOwner(),
+                                L"The neural net model is not installed.\nIt belongs in models\\neuralnet next to facetrack.exe.",
+                                L"FaceTrack", MB_ICONINFORMATION);
+                    g.loading = true;
+                    SendMessageW(Ctl(id), CB_SETCURSEL, g.s.tracker, 0);
+                    g.loading = false;
+                    break;
+                }
+                if (sel < 0 || sel > 2 || sel == g.s.tracker) break;
+                g.s.tracker = sel;
+                const auto allowed = FiltersFor(sel);
+                if (std::find(allowed.begin(), allowed.end(), g.s.filterMode) == allowed.end()) g.s.filterMode = allowed[0];
+                FillFilters();
+                ShowFilterCtls();
+                if (g.set) InvalidateRect(g.set, nullptr, FALSE);
+                SettingsChanged();
+                RestartEngine();
+            }
+            break;
+        case IdPointModel:
+            if (code == CBN_SELCHANGE) {
+                g.s.pointModel = SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0) == 1 ? 1 : 0;
+                SettingsChanged();
+            }
+            break;
+        case IdPointThresh:
+            if (code == ui::kSliderChanged) {
+                g.s.pointThreshold = ui::SliderGet(Ctl(id));
+                SettingsChanged();
+            }
+            break;
+        case IdFilterMode:
+            if (code == CBN_SELCHANGE) {
+                const LRESULT sel = SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0);
+                if (sel >= 0) g.s.filterMode = static_cast<int>(SendMessageW(Ctl(id), CB_GETITEMDATA, sel, 0));
+                ShowFilterCtls();
+                InvalidateRect(g.set, nullptr, FALSE);
+                SettingsChanged();
+            }
+            break;
+        case IdSimple:
+        case IdAccRot:
+        case IdAccPos:
+        case IdAccDz:
+        case IdNeck:
+            g.s.neck = ui::ToggleGet(Ctl(IdNeck)) ? 100 : 0;
+            SettingsChanged();
+            break;
+        case IdLeanView:
+            g.s.leanFollowsView = ui::ToggleGet(Ctl(IdLeanView));
+            SettingsChanged();
+            break;
+        case IdSteadyBack:
+            g.s.steadyBack = ui::ToggleGet(Ctl(IdSteadyBack));
+            SettingsChanged();
+            break;
+        case IdPredict:
+            if (code == ui::kSliderChanged) {
+                const int v = ui::SliderGet(Ctl(id));
+                (id == IdSimple   ? g.s.simple
+                 : id == IdAccRot ? g.s.accRot
+                 : id == IdAccPos ? g.s.accPos
+                 : id == IdAccDz  ? g.s.accDz
+                                   : g.s.predict) = v;
+                SettingsChanged();
+            }
+            break;
+        case IdAutoProfile:
+            g.s.autoProfile = ui::ToggleGet(Ctl(IdAutoProfile));
+            SettingsChanged();
+            break;
+        case IdProfileGame:
+            SaveProfileForGame();
             break;
         case IdUdpOut:
             g.s.udpOut = ui::ToggleGet(Ctl(IdUdpOut));
@@ -1435,6 +1945,7 @@ void OnCommand(int id, int code) {
                  : id == IdReactRot  ? g.s.reactRot
                  : id == IdReactPos  ? g.s.reactPos
                                      : g.s.steady) = v;
+                if (id == IdReactRot) g.s.reactPos = v;
                 SettingsChanged();
             }
             break;
@@ -1619,7 +2130,15 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 PollHotkeys();
                 const bool visible = IsWindowVisible(h) && !IsIconic(h);
                 const bool setVisible = g.set && IsWindowVisible(g.set) && !IsIconic(g.set);
-                g.live = g.engine.Snapshot(visible && !g.s.hideCamera);
+                const bool imagePage = setVisible && g.page == kPageImage;
+                g.live = g.engine.Snapshot((visible && !g.s.hideCamera) || imagePage);
+                AutoProfileForGame();
+                if (imagePage) {
+                    InvalidateRect(g.image, nullptr, FALSE);
+                    // automatische Werte ändert die Kamera selbst: ab und zu neu lesen (nicht beim Ziehen)
+                    static int camTick = 0;
+                    if (++camTick % 15 == 0 && !GetCapture()) RefreshCamPage();
+                }
                 if (g.live.raw.valid && g.live.raw.z > 5) {  // Abstand mitteln (für die Kalibrierung)
                     g.zAvg = g.zCount == 0 ? g.live.raw.z : g.zAvg + (g.live.raw.z - g.zAvg) * 0.05;
                     ++g.zCount;
@@ -1704,17 +2223,20 @@ int ConsoleMain(int argc, wchar_t** argv) {
     std::string err;
     if (HasFlag(argc, argv, L"--register")) {
         std::wstring prev;
-        if (!RegisterNpClient(ExeDir(), prev, err)) {
+        std::wstring prevFt;
+        if (!RegisterNpClient(ExeDir(), prev, err) || !RegisterFreeTrack(ExeDir(), prevFt, err)) {
             std::printf("Error: %s\n", err.c_str());
             return 1;
         }
+        std::printf("FreeTrack interface:\n  %s\n", ToUtf8(ReadFreeTrackPath()).c_str());
         std::printf("FaceTrack is now registered as the TrackIR interface:\n  %s\n", ToUtf8(ReadNpClientPath()).c_str());
         if (!prev.empty()) std::printf("Previous entry (saved, restored with --unregister):\n  %s\n", ToUtf8(prev).c_str());
         return 0;
     }
     if (HasFlag(argc, argv, L"--unregister")) {
         std::wstring restored;
-        if (!UnregisterNpClient(restored, err)) {
+        std::wstring restoredFt;
+        if (!UnregisterNpClient(restored, err) || !UnregisterFreeTrack(restoredFt, err)) {
             std::printf("Error: %s\n", err.c_str());
             return 1;
         }

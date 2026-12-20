@@ -28,6 +28,8 @@ struct FaceResult {
     float landmarkMs = 0;     // Zeit Punkte-Modell (inkl. Vorbereitung)
     float cropX = 0, cropY = 0, cropW = 0, cropH = 0;  // Ausschnitt für das Punkte-Modell
     std::array<Landmark, 66> lm{};
+    int numPoints = 0;  // IR-Punkt-Tracker: gefundene LEDs
+    float px[8] = {}, py[8] = {};
 };
 
 class FaceTracker {

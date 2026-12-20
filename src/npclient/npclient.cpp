@@ -14,6 +14,7 @@
 #include <cstring>
 #include <string>
 
+#include "../game_data.h"
 #include "../shared_pose.h"
 
 namespace {
@@ -52,17 +53,7 @@ LONG g_lastSrcFrame = -1;
 TirData g_last{};
 
 // ---------- Verschlüsselung pro Spiel ----------
-// Schlüssel aus der Spieleliste "FaceTrackNoIR Supported Games.csv" (Spalte FTN_ID),
-// umgerechnet wie in opentrack csv/csv.cpp (Bytes 3..10, umsortiert).
-struct GameKey {
-    unsigned short id;
-    unsigned char table[8];
-};
-const GameKey kGameKeys[] = {
-    {1003, {0x5F, 0xD1, 0xDC, 0xB6, 0x65, 0x2F, 0x57, 0x5A}},  // DCS (A-10C / DCS World)
-    {1006, {0x9B, 0xFC, 0x88, 0xF6, 0x8F, 0x86, 0x56, 0x05}},  // DCS: Black Shark
-    {1005, {0x79, 0xD2, 0xB0, 0xAF, 0x22, 0xF7, 0xA6, 0xF3}},  // LockOn: Flaming Cliffs 2
-};
+// Schlüssel pro Spiel: aus opentracks Spieleliste (game_data.h, erzeugt von tools/gen_game_data.py).
 bool g_encrypt = false;
 unsigned char g_table[8] = {};
 
@@ -234,13 +225,12 @@ NP_EXPORT(int) NP_UnregisterWindowHandle() {
 
 NP_EXPORT(int) NP_RegisterProgramProfileID(unsigned short id) {
     g_encrypt = false;
-    for (const GameKey& k : kGameKeys) {
-        if (k.id == id) {
-            std::memcpy(g_table, k.table, sizeof(g_table));
-            g_encrypt = true;
-        }
+    const GameInfo* gi = FindGame(id);
+    if (gi && gi->hasKey) {
+        std::memcpy(g_table, gi->key, sizeof(g_table));
+        g_encrypt = true;
     }
-    Log("NP_RegisterProgramProfileID %u (%s)", id, g_encrypt ? "verschluesselt" : "unverschluesselt");
+    Log("NP_RegisterProgramProfileID %u %s (%s)", id, gi ? gi->name : "(unbekannt)", g_encrypt ? "verschluesselt" : "unverschluesselt");
     g_lastOpenTry = 0;
     if (OpenShared() && g_writable) InterlockedExchange(&g_shm->gameId, id);
     return 0;
@@ -339,7 +329,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         char a[MAX_PATH * 3] = {};
         WideCharToMultiByte(CP_UTF8, 0, exe, -1, a, sizeof(a), nullptr, nullptr);
-        Log("NPClient64.dll geladen von: %s", a);
+        Log("%s geladen von: %s", sizeof(void*) == 8 ? "NPClient64.dll" : "NPClient.dll (32 Bit)", a);
     }
     if (reason == DLL_PROCESS_DETACH) CloseShared();
     return TRUE;

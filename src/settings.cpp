@@ -17,6 +17,10 @@ void PutFloat(const wchar_t* sec, const wchar_t* key, float v, const std::wstrin
     swprintf_s(b, L"%.3f", v);
     WritePrivateProfileStringW(sec, key, b, f.c_str());
 }
+const wchar_t* const kCamKeys[Settings::kCamProps] = {L"Belichtung", L"Verstaerkung", L"Helligkeit", L"Kontrast",
+                                                       L"Gamma",      L"Schaerfe",     L"Gegenlicht", L"Flimmerschutz"};
+constexpr int kUnset = -2147483647;
+
 int GetInt(const wchar_t* sec, const wchar_t* key, int def, const std::wstring& f) {
     return static_cast<int>(GetPrivateProfileIntW(sec, key, def, f.c_str()));
 }
@@ -87,6 +91,11 @@ bool Settings::Load(const std::wstring& f) {
     if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     device = GetInt(L"Kamera", L"Geraet", device, f);
     model = GetInt(L"Kamera", L"Modell", model, f);
+    tracker = GetInt(L"Kamera", L"Tracker", model == 4 ? 1 : tracker, f);
+    if (model < 0 || model > 3) model = 1;  // früher war 4 das Neuralnet
+    if (tracker < 0 || tracker > 2) tracker = 0;
+    pointModel = GetInt(L"Kamera", L"PunktModell", pointModel, f) == 1 ? 1 : 0;
+    pointThreshold = GetInt(L"Kamera", L"PunktSchwelle", pointThreshold, f);
     fov = GetFloat(L"Kamera", L"Bildwinkel", fov, f);
     camWidth = GetInt(L"Kamera", L"Breite", camWidth, f);
     camHeight = GetInt(L"Kamera", L"Hoehe", camHeight, f);
@@ -96,10 +105,28 @@ bool Settings::Load(const std::wstring& f) {
     steady = GetInt(L"Glaettung", L"Ruhe", steady, f);
     reactRot = GetInt(L"Glaettung", L"DrehungDirekt", reactRot, f);
     reactPos = GetInt(L"Glaettung", L"PositionDirekt", reactPos, f);
+    filterMode = GetInt(L"Glaettung", L"FilterArt", filterMode, f);
+    if (filterMode < 0 || filterMode > 2) filterMode = 0;
+    simple = GetInt(L"Glaettung", L"Einfach", simple, f);
+    accRot = GetInt(L"Glaettung", L"AccelaDrehung", accRot, f);
+    accPos = GetInt(L"Glaettung", L"AccelaPosition", accPos, f);
+    accDz = GetInt(L"Glaettung", L"AccelaTotzone", accDz, f);
+    predict = GetInt(L"Glaettung", L"Vorhersage", predict, f);
+    neck = GetInt(L"Glaettung", L"Nacken", neck, f);
+    leanFollowsView = GetInt(L"Glaettung", L"LehnenFolgtBlick", leanFollowsView, f) != 0;
+    steadyBack = GetInt(L"Glaettung", L"RuhigHinten", steadyBack, f) != 0;
     hideCamera = GetInt(L"Anzeige", L"KameraAusblenden", hideCamera, f) != 0;
     compact = GetInt(L"Anzeige", L"Kompakt", compact, f) != 0;
     trayHintShown = GetInt(L"Anzeige", L"TrayHinweis", trayHintShown, f) != 0;
+    autoProfile = GetInt(L"Anzeige", L"ProfilProSpiel", autoProfile, f) != 0;
     udpOut = GetInt(L"Ausgabe", L"OpenTrackUDP", udpOut, f) != 0;
+    for (int p = 0; p < kCamProps; ++p) {
+        const std::wstring k = std::wstring(kCamKeys[p]);
+        const int v = GetInt(L"Bild", k.c_str(), kUnset, f);
+        camSet[p] = v != kUnset;
+        camValue[p] = camSet[p] ? v : 0;
+        camAuto[p] = GetInt(L"Bild", (k + L"Auto").c_str(), 0, f) != 0;
+    }
     udpPort = GetInt(L"Ausgabe", L"Port", udpPort, f);
     if (udpPort < 1 || udpPort > 65535) udpPort = 4242;
     keyCenter = GetHotkey(L"Zentrieren", keyCenter, f);
@@ -143,6 +170,9 @@ bool Settings::Load(const std::wstring& f) {
 bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Kamera", L"Geraet", device, f);
     PutInt(L"Kamera", L"Modell", model, f);
+    PutInt(L"Kamera", L"Tracker", tracker, f);
+    PutInt(L"Kamera", L"PunktModell", pointModel, f);
+    PutInt(L"Kamera", L"PunktSchwelle", pointThreshold, f);
     PutFloat(L"Kamera", L"Bildwinkel", fov, f);
     PutInt(L"Kamera", L"Breite", camWidth, f);
     PutInt(L"Kamera", L"Hoehe", camHeight, f);
@@ -152,10 +182,27 @@ bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Glaettung", L"Ruhe", steady, f);
     PutInt(L"Glaettung", L"DrehungDirekt", reactRot, f);
     PutInt(L"Glaettung", L"PositionDirekt", reactPos, f);
+    PutInt(L"Glaettung", L"FilterArt", filterMode, f);
+    PutInt(L"Glaettung", L"Einfach", simple, f);
+    PutInt(L"Glaettung", L"AccelaDrehung", accRot, f);
+    PutInt(L"Glaettung", L"AccelaPosition", accPos, f);
+    PutInt(L"Glaettung", L"AccelaTotzone", accDz, f);
+    PutInt(L"Glaettung", L"Vorhersage", predict, f);
+    PutInt(L"Glaettung", L"Nacken", neck, f);
+    PutInt(L"Glaettung", L"LehnenFolgtBlick", leanFollowsView ? 1 : 0, f);
+    PutInt(L"Glaettung", L"RuhigHinten", steadyBack ? 1 : 0, f);
     PutInt(L"Anzeige", L"KameraAusblenden", hideCamera ? 1 : 0, f);
     PutInt(L"Anzeige", L"Kompakt", compact ? 1 : 0, f);
     PutInt(L"Anzeige", L"TrayHinweis", trayHintShown ? 1 : 0, f);
+    PutInt(L"Anzeige", L"ProfilProSpiel", autoProfile ? 1 : 0, f);
     PutInt(L"Ausgabe", L"OpenTrackUDP", udpOut ? 1 : 0, f);
+    WritePrivateProfileSectionW(L"Bild", L"", f.c_str());  // nicht gesetzte Werte entfernen
+    for (int p = 0; p < kCamProps; ++p) {
+        if (!camSet[p]) continue;
+        const std::wstring k = std::wstring(kCamKeys[p]);
+        PutInt(L"Bild", k.c_str(), camValue[p], f);
+        PutInt(L"Bild", (k + L"Auto").c_str(), camAuto[p] ? 1 : 0, f);
+    }
     PutInt(L"Ausgabe", L"Port", udpPort, f);
     PutHotkey(L"Zentrieren", keyCenter, f);
     PutHotkey(L"AnAus", keyToggle, f);

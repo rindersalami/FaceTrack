@@ -28,7 +28,7 @@ add_executable(facetrack WIN32
   src/joystick.cpp
   src/camera.cpp
   src/face_tracker.cpp
-  src/neural_tracker.cpp
+  src/neural_tracker.cpp src/point_tracker.cpp
   src/pose.cpp
   src/dcs_output.cpp
 )
@@ -42,6 +42,25 @@ set_target_properties(npclient PROPERTIES OUTPUT_NAME NPClient64)
 # Statische Laufzeit: die DLL braucht im DCS-Prozess keine zusätzlichen DLLs
 set_property(TARGET npclient PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# FreeTrack-Schnittstelle (64 Bit)
+add_library(freetrackclient SHARED src/npclient/freetrackclient.cpp src/npclient/freetrackclient.def)
+set_target_properties(freetrackclient PROPERTIES OUTPUT_NAME FreeTrackClient64)
+set_property(TARGET freetrackclient PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# 32-Bit-DLLs für ältere Spiele (NPClient.dll, FreeTrackClient.dll): eigener Unter-Build mit -A Win32
+include(ExternalProject)
+set(DLL32_DIR ${CMAKE_BINARY_DIR}/dll32)
+ExternalProject_Add(dll32
+  SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/dll32
+  BINARY_DIR ${DLL32_DIR}
+  CMAKE_GENERATOR ${CMAKE_GENERATOR}
+  CMAKE_GENERATOR_PLATFORM Win32
+  BUILD_COMMAND ${CMAKE_COMMAND} --build ${DLL32_DIR} --config Release
+  INSTALL_COMMAND ""
+  BUILD_ALWAYS 1
+  BUILD_BYPRODUCTS ${DLL32_DIR}/Release/NPClient.dll ${DLL32_DIR}/Release/FreeTrackClient.dll)
+add_dependencies(facetrack dll32 freetrackclient npclient)
+
 add_executable(npclient_test src/npclient/npclient_test.cpp)
 target_link_libraries(npclient_test PRIVATE advapi32)
 
@@ -49,6 +68,9 @@ target_link_libraries(npclient_test PRIVATE advapi32)
 set(SETUP_FILES
   "app|facetrack.exe|$<TARGET_FILE:facetrack>"
   "app|NPClient64.dll|$<TARGET_FILE:npclient>"
+  "app|NPClient.dll|${DLL32_DIR}/Release/NPClient.dll"
+  "app|FreeTrackClient64.dll|$<TARGET_FILE:freetrackclient>"
+  "app|FreeTrackClient.dll|${DLL32_DIR}/Release/FreeTrackClient.dll"
   "app|onnxruntime.dll|${ORT_DIR}/lib/onnxruntime.dll"
 )
 file(GLOB SETUP_MODELS ${CMAKE_CURRENT_SOURCE_DIR}/models/*.onnx)
@@ -77,7 +99,7 @@ set_target_properties(setup PROPERTIES OUTPUT_NAME FaceTrack_Setup)
 # Statische Laufzeit: Setup läuft auch ohne installierte Visual-C++-Laufzeit
 set_property(TARGET setup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 target_link_libraries(setup PRIVATE gdi32 user32 advapi32 shell32 ole32 uuid comctl32 dwmapi uxtheme gdiplus)
-add_dependencies(setup facetrack npclient)
+add_dependencies(setup facetrack npclient freetrackclient dll32)
 # Setup neu packen, wenn sich App, DLL oder Profil ändern
 add_custom_command(TARGET facetrack POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/setup_payload_$<CONFIG>.rc)
@@ -87,10 +109,18 @@ add_custom_command(TARGET npclient POST_BUILD
 # DLL und Modelle neben die .exe kopieren
 add_custom_command(TARGET facetrack POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ORT_DIR}/lib/onnxruntime.dll $<TARGET_FILE_DIR:facetrack>
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DLL32_DIR}/Release/NPClient.dll ${DLL32_DIR}/Release/FreeTrackClient.dll $<TARGET_FILE_DIR:facetrack>
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/models $<TARGET_FILE_DIR:facetrack>/models
 )
 
 # Test für den Neuralnet-Tracker (nur Entwicklung)
-add_executable(nntest tools/nntest.cpp src/camera.cpp src/neural_tracker.cpp src/pose.cpp)
+add_executable(nntest tools/nntest.cpp src/camera.cpp src/neural_tracker.cpp src/point_tracker.cpp src/pose.cpp)
 target_include_directories(nntest PRIVATE ${ORT_DIR}/include)
 target_link_libraries(nntest PRIVATE ${ORT_DIR}/lib/onnxruntime.lib mfplat mf mfreadwrite mfuuid ole32 user32)
+
+# Filter-Test (Accela, Vorhersage)
+add_executable(filtertest tools/filtertest.cpp)
+target_include_directories(filtertest PRIVATE src)
+
+# IR-Punkt-Tracker-Test (künstliche Bilder)
+add_executable(pointtest tools/pointtest.cpp src/point_tracker.cpp)

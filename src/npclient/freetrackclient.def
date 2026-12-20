@@ -1,0 +1,6 @@
+EXPORTS
+    FTGetData
+    FTReportName
+    FTReportID
+    FTGetDllVersion
+    FTProvider

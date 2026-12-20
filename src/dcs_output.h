@@ -25,10 +25,15 @@ public:
     bool TakeRecenterRequest();
     long GameReads() const { return shm_ ? shm_->gameReads : 0; }
     long GameId() const { return shm_ ? shm_->gameId : 0; }
+    long FtReads() const { return shm_ ? shm_->ftReads : 0; }
+    long FtGameId() const { return shm_ ? shm_->ftGameId : 0; }
 
 private:
     void* map_ = nullptr;
     FaceTrackShared* shm_ = nullptr;
+    void* ftMap_ = nullptr;  // FreeTrack-Speicher "FT_SharedMem"
+    void* ftMutex_ = nullptr;
+    FTHeap* ft_ = nullptr;
 };
 
 // Registry: HKCU\Software\NaturalPoint\NATURALPOINT\NPClient Location, Wert "Path"
@@ -37,3 +42,8 @@ std::wstring ReadNpClientPath();
 bool RegisterNpClient(const std::wstring& dllDir, std::wstring& previous, std::string& error);
 // Stellt den gesicherten Eintrag wieder her (oder leert ihn).
 bool UnregisterNpClient(std::wstring& restored, std::string& error);
+
+// Dasselbe für FreeTrack-Spiele: HKCU\Software\Freetrack\FreeTrackClient, Wert "Path"
+std::wstring ReadFreeTrackPath();
+bool RegisterFreeTrack(const std::wstring& dllDir, std::wstring& previous, std::string& error);
+bool UnregisterFreeTrack(std::wstring& restored, std::string& error);

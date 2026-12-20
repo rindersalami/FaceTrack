@@ -23,9 +23,10 @@ namespace {
 constexpr wchar_t kUninstKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FaceTrack";
 constexpr wchar_t kNpKey[] = L"Software\\NaturalPoint\\NATURALPOINT\\NPClient Location";
 constexpr wchar_t kNpBackup[] = L"FaceTrackPreviousPath";
+constexpr wchar_t kFtKey[] = L"Software\\Freetrack\\FreeTrackClient";  // FreeTrack-Spiele
 constexpr wchar_t kAppClass[] = L"FaceTrackMain";
 constexpr UINT kAppQuit = WM_APP + 3;  // wie in app_main.cpp
-constexpr wchar_t kVersion[] = L"1.2.0";
+constexpr wchar_t kVersion[] = L"1.3.0";
 
 constexpr UINT WM_SETUP_PROGRESS = WM_APP + 10;
 constexpr UINT WM_SETUP_DONE = WM_APP + 11;
@@ -168,27 +169,27 @@ void RegDw(HKEY k, const wchar_t* name, DWORD v) {
 }
 
 // FaceTrack als TrackIR-Schnittstelle eintragen (fremden Eintrag einmal sichern) – wie die App selbst
-void RegisterNpClient(const std::wstring& dir) {
+void RegisterPath(const wchar_t* regKey, const std::wstring& dir) {
     std::wstring path = dir;
     for (auto& c : path)
         if (c == L'\\') c = L'/';
     if (path.back() != L'/') path.push_back(L'/');
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kNpKey, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, regKey, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
         return;
-    const std::wstring prev = RegRead(HKEY_CURRENT_USER, kNpKey, L"Path");
-    if (!prev.empty() && !SamePath(prev, path) && RegRead(HKEY_CURRENT_USER, kNpKey, kNpBackup).empty())
+    const std::wstring prev = RegRead(HKEY_CURRENT_USER, regKey, L"Path");
+    if (!prev.empty() && !SamePath(prev, path) && RegRead(HKEY_CURRENT_USER, regKey, kNpBackup).empty())
         RegSz(k, kNpBackup, prev);
     RegSz(k, L"Path", path);
     RegCloseKey(k);
 }
 
 // Nur zurücksetzen, wenn der Eintrag auf diese Installation zeigt
-void UnregisterNpClient(const std::wstring& dir) {
-    if (!SamePath(RegRead(HKEY_CURRENT_USER, kNpKey, L"Path"), dir)) return;
+void UnregisterPath(const wchar_t* regKey, const std::wstring& dir) {
+    if (!SamePath(RegRead(HKEY_CURRENT_USER, regKey, L"Path"), dir)) return;
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kNpKey, 0, KEY_READ | KEY_WRITE, &k) != ERROR_SUCCESS) return;
-    RegSz(k, L"Path", RegRead(HKEY_CURRENT_USER, kNpKey, kNpBackup));
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, regKey, 0, KEY_READ | KEY_WRITE, &k) != ERROR_SUCCESS) return;
+    RegSz(k, L"Path", RegRead(HKEY_CURRENT_USER, regKey, kNpBackup));
     RegDeleteValueW(k, kNpBackup);
     RegCloseKey(k);
 }
@@ -345,7 +346,8 @@ std::wstring Install(const Options& o, HWND progressTo) {
         RegDw(k, L"EstimatedSize", static_cast<DWORD>(total / 1024));
         RegCloseKey(k);
     }
-    RegisterNpClient(o.dir);  // die App prüft das zusätzlich bei jedem Start
+    RegisterPath(kNpKey, o.dir);  // TrackIR-Spiele; die App prüft das zusätzlich bei jedem Start
+    RegisterPath(kFtKey, o.dir);  // FreeTrack-Spiele
     if (progressTo) PostMessageW(progressTo, WM_SETUP_PROGRESS, 100, 0);
     return {};
 }
@@ -363,7 +365,8 @@ int Uninstall(const std::wstring& dir, const std::wstring& launcher, bool selfDe
                     msgTitle.c_str(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
 
     QuitRunningApp();
-    UnregisterNpClient(dir);
+    UnregisterPath(kNpKey, dir);
+    UnregisterPath(kFtKey, dir);
 
     std::vector<std::wstring> failed;
     auto del = [&](const std::wstring& p) {
@@ -448,7 +451,7 @@ void Paint(HWND h) {
     ui::Text(dc, L"Install folder", {S(40), S(102), S(400), S(122)}, ui::fSmall, ui::C.dim, DT_LEFT | DT_SINGLELINE);
     ui::FillRound(dc, {S(40), S(124), rc.right - S(140), S(156)}, S(10), ui::C.control, ui::C.border);
     ui::Text(dc,
-             L"Installs the app, the TrackIR interface for DCS, 4 AI models and the default profile.\n"
+             L"Installs the app, the TrackIR and FreeTrack interfaces for games, 4 AI models and the default profile.\n"
              L"No admin rights needed. Your own profiles in Documents\\FaceTrack are kept.\n"
              L"On every start FaceTrack checks that DCS uses it.",
              {S(40), S(212), rc.right - S(40), S(276)}, ui::fSmall, ui::C.dim, DT_LEFT | DT_WORDBREAK);

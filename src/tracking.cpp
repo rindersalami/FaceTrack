@@ -49,6 +49,30 @@ std::string ToUtf8(const std::wstring& w) {
 // Grundrichtung unserer Kamera-Achsen -> TrackIR (per "Umkehren" je Achse änderbar)
 constexpr float kBaseSign[kNumAxes] = {-1, -1, 1, -1, -1, 1};
 
+// Position nach den Kurven: in[] Kopf, out[] Spiel (beide noch ohne Vorzeichen-Umkehr).
+// Lehnen folgt Blick: verstärkt die Kurve die Drehung (Kopf 45° -> Blick 180°), wird das Lehnen
+// um den Unterschied mitgedreht, so geht "nach vorn lehnen" in die Richtung, in die man im Spiel schaut.
+// Ruhig nach hinten: ab 100° Blick nach hinten blendet die Position bis 140° aus (kein Springen).
+void ShapePosition(const Settings& cfg, const float in[kNumAxes], float out[kNumAxes]) {
+    constexpr double kDeg = 3.14159265358979323846 / 180.0;
+    if (cfg.leanFollowsView) {
+        const double dy = cfg.axis[0].enabled ? (out[0] - in[0]) * kDeg : 0.0;
+        const double dp = cfg.axis[1].enabled ? (out[1] - in[1]) * kDeg : 0.0;
+        // t' = Ry(dy) * Rx(dp) * t   (Kamera-Achsen: x rechts, y unten, z weg)
+        const double x = out[3], y = out[4], z = out[5];
+        const double cy = std::cos(dy), sy = std::sin(dy), cp = std::cos(dp), sp = std::sin(dp);
+        const double y1 = cp * y - sp * z, z1 = sp * y + cp * z;
+        out[3] = static_cast<float>(cy * x + sy * z1);
+        out[4] = static_cast<float>(y1);
+        out[5] = static_cast<float>(-sy * x + cy * z1);
+    }
+    if (cfg.steadyBack && cfg.axis[0].enabled) {
+        const double a = std::fabs(out[0]);
+        const double keep = a <= 100.0 ? 1.0 : a >= 140.0 ? 0.0 : 1.0 - (a - 100.0) / 40.0;
+        for (int i = 3; i < 6; ++i) out[i] = static_cast<float>(out[i] * keep);
+    }
+}
+
 }  // namespace
 
 bool TrackingEngine::Start(const Settings& s, std::string& error) {
@@ -57,8 +81,11 @@ bool TrackingEngine::Start(const Settings& s, std::string& error) {
         std::lock_guard<std::mutex> lock(settingsMutex_);
         settings_ = s;
     }
-    useNeural_ = s.model == 4;
-    if (useNeural_) {
+    useNeural_ = s.tracker == 1;
+    usePoints_ = s.tracker == 2;
+    if (usePoints_) {
+        // braucht kein Modell
+    } else if (useNeural_) {
         if (!neural_.Init(ExeDir() + L"\\models\\neuralnet", 2, error)) {
             error = "Neuralnet: " + error;
             return false;
@@ -73,6 +100,9 @@ bool TrackingEngine::Start(const Settings& s, std::string& error) {
         error = cam_.Error();
         return false;
     }
+    static_assert(Settings::kCamProps == kNumCamProps, "Kamera-Einstellungen");
+    for (int p = 0; p < kNumCamProps; ++p)  // gespeicherte Bildeinstellungen anwenden
+        if (s.camSet[p]) cam_.SetControl(p, s.camValue[p], s.camAuto[p]);
     {
         std::lock_guard<std::mutex> lock(modesMutex_);
         modes_ = cam_.modes;
@@ -83,9 +113,13 @@ bool TrackingEngine::Start(const Settings& s, std::string& error) {
     }
     const auto devices = Camera::ListDevices();
     char info[256];
-    std::snprintf(info, sizeof(info), "%s  %ux%u @ %.0f fps  |  Model %d",
+    char mode[32];
+    if (s.tracker == 2) std::snprintf(mode, sizeof(mode), "IR points");
+    else if (s.tracker == 1) std::snprintf(mode, sizeof(mode), "Neural net");
+    else std::snprintf(mode, sizeof(mode), "Face %d", s.model);
+    std::snprintf(info, sizeof(info), "%s  %ux%u @ %.0f fps  |  %s",
                   s.device < static_cast<int>(devices.size()) ? ToUtf8(devices[s.device]).c_str() : "?", cam_.Width(),
-                  cam_.Height(), cam_.Fps(), s.model);
+                  cam_.Height(), cam_.Fps(), mode);
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         state_ = LiveState{};
@@ -234,6 +268,8 @@ void TrackingEngine::Loop() {
     Settings cfg;
     int cfgVersion = -1;
     HeadFilter filter;
+    PointTracker points;
+    PointPose pointPose;
 
     Frame frame;
     int64_t ts = 0, lastTs = 0;
@@ -243,6 +279,7 @@ void TrackingEngine::Loop() {
     double t0 = NowSec();
     uint64_t cpu0 = ProcessCpu100ns();
     long lastReads = dcs_.GameReads();
+    long lastFtReads = dcs_.FtReads();
     float lastOut[kNumAxes] = {};
     float outVel[kNumAxes] = {};  // Änderung pro Bild, für die Vorhersage
     float lastSent[kNumAxes] = {};
@@ -261,9 +298,22 @@ void TrackingEngine::Loop() {
             cfg = settings_;
             cfgVersion = settingsVersion_;
             estimator.SetCamera(static_cast<int>(cam_.Width()), static_cast<int>(cam_.Height()), cfg.fov);
-            filter.SetParams(SmoothToMinCutoff(cfg.smoothRot, true), FilterBeta(cfg.reactRot, true),
-                             SmoothToMinCutoff(cfg.smoothPos, false), FilterBeta(cfg.reactPos, false),
-                             SteadyToDeadzone(cfg.steady, true), SteadyToDeadzone(cfg.steady, false));
+            pointPose.SetCamera(cam_.Width() / 2.0 / std::tan(cfg.fov * 3.14159265358979323846 / 360.0),
+                                cam_.Width() / 2.0, cam_.Height() / 2.0);
+            {
+                int sR = cfg.smoothRot, sP = cfg.smoothPos, rR = cfg.reactRot, rP = cfg.reactPos, st = cfg.steady;
+                if (cfg.filterMode == 1) {  // Einfach: ein Regler für alles
+                    sR = sP = cfg.simple;
+                    rR = rP = 50;
+                    st = cfg.simple * 4 / 5;
+                }
+                filter.SetParams(SmoothToMinCutoff(sR, true), FilterBeta(rR, true), SmoothToMinCutoff(sP, false),
+                                 FilterBeta(rP, false), SteadyToDeadzone(st, true), SteadyToDeadzone(st, false));
+                filter.SetMode(cfg.filterMode == 2 ? 1 : 0, 0.1 + cfg.accRot * 0.04, 0.02 + cfg.accPos * 0.006,
+                               cfg.accDz * 0.01, cfg.accDz * 0.005);
+                filter.SetPrediction(cfg.predict / 100.0 * 0.05);
+                estimator.SetNeck(cfg.neck / 100.0f);
+            }
         }
 
         if (!cam_.ReadFrame(frame, ts)) {
@@ -273,7 +323,20 @@ void TrackingEngine::Loop() {
         }
         FaceResult r;
         NeuralResult nr;
-        if (useNeural_) {
+        PointResult pr;
+        if (usePoints_) {
+            pr = points.Detect(frame, cfg.pointThreshold);
+            r.found = pr.found;
+            r.hasLandmarks = false;
+            r.landmarkMs = pr.ms;
+            r.confidence = pr.found ? 1.0f : 0.0f;
+            r.numPoints = pr.n;
+            for (int i = 0; i < pr.n; ++i) {
+                r.px[i] = pr.x[i];
+                r.py[i] = pr.y[i];
+            }
+            estimator.SkipShape();
+        } else if (useNeural_) {
             nr = neural_.Process(frame);
             r.found = nr.found;
             r.detectorRan = nr.localizerRan;
@@ -327,8 +390,9 @@ void TrackingEngine::Loop() {
         lastTs = ts;
         const double dt = dtRaw > 0 && dtRaw < 1.0 ? dtRaw : 1.0 / 30.0;
         if (dcs_.TakeRecenterRequest()) centerRequest_ = true;  // Zentrieren-Taste in DCS
-        const bool poseOk = r.found && (useNeural_ ? estimator.FromNeural(nr.q, nr.cx, nr.cy, nr.size, raw)
-                                                   : estimator.Estimate(r.lm, raw));
+        const bool poseOk = r.found && (usePoints_    ? pointPose.Solve(pr, cfg.pointModel, raw)
+                                        : useNeural_ ? estimator.FromNeural(nr.q, nr.cx, nr.cy, nr.size, raw)
+                                                     : estimator.Estimate(r.lm, raw));
         if (poseOk) {
             // Nach kurzem Aussetzer läuft der Filter einfach weiter: kein Sprung
             const HeadPose smooth = filter.Smooth(raw, dt * (lostFrames + 1));
@@ -346,6 +410,7 @@ void TrackingEngine::Loop() {
                 // Gesicht länger weg: alles neu aufbauen
                 estimator.Reset();
                 neural_.Reset();
+                pointPose.Reset();
                 filter.Reset();
                 validStreak = 0;
             }
@@ -361,8 +426,9 @@ void TrackingEngine::Loop() {
             for (int a = 0; a < kNumAxes; ++a) {
                 const AxisSettings& ax = cfg.axis[a];
                 out[a] = ax.enabled ? ax.Map(in[a]) : 0.0f;
-                outVel[a] = 0.5f * outVel[a] + 0.5f * (out[a] - lastOut[a]);
             }
+            ShapePosition(cfg, in, out);
+            for (int a = 0; a < kNumAxes; ++a) outVel[a] = 0.5f * outVel[a] + 0.5f * (out[a] - lastOut[a]);
             std::memcpy(lastOut, out, sizeof(out));
         } else if (lostFrames <= kMaxLostFrames) {
             // Kurz kein brauchbares Bild (z. B. Kopf weit gedreht): Bewegung vorhersagen und
@@ -393,7 +459,7 @@ void TrackingEngine::Loop() {
         }
 
         float axes[4][2] = {};
-        bool axesOk = raw.valid;
+        bool axesOk = raw.valid && !usePoints_;
         if (axesOk) {
             const double pts[4][3] = {{0, 0, 0}, {0.3, 0, 0}, {0, 0.3, 0}, {0, 0, 0.3}};
             for (int i = 0; i < 4 && axesOk; ++i) axesOk = estimator.Project(pts[i], axes[i][0], axes[i][1]);
@@ -435,6 +501,10 @@ void TrackingEngine::Loop() {
             s.gameReadsPerSec = (reads - lastReads) / span;
             s.gameId = dcs_.GameId();
             lastReads = reads;
+            const long ftReads = dcs_.FtReads();
+            s.ftReadsPerSec = (ftReads - lastFtReads) / span;
+            s.ftGameId = dcs_.FtGameId();
+            lastFtReads = ftReads;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 state_.stats = s;
