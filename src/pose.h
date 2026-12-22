@@ -28,9 +28,6 @@ public:
     // Gesichtsform: in den ersten Sekunden frontal lernt der Tracker die Abweichung deines
     // Gesichts vom Durchschnittsmodell (nur x/y, begrenzt). ShapeReady: fertig oder aufgegeben.
     bool ShapeReady() const { return shapeDone_; }
-    // Position am Drehpunkt im Nacken statt an der Nase messen (0..1): reines Drehen verschiebt dann
-    // die Position nicht mehr (wie opentrack "translation compensation")
-    void SetNeck(float amount) { neck_ = amount; }
     void SkipShape() { shapeDone_ = true; }
 
     // Rohe Pose relativ zur Kamera (ohne Zentrierung)
@@ -65,10 +62,9 @@ private:
     double adjSum_[66][2] = {};
     int adjFrames_ = 0;
     bool shapeDone_ = false;
-    float neck_ = 1.0f;
     // Nacken-Drehpunkt relativ zum Messpunkt, in Kopf-Achsen bei Frontalhaltung (cm: rechts, unten, hinten)
     void AddNeck(const double Rrel[9], double down, double back, HeadPose& out) const {
-        const double oy = down * neck_, oz = back * neck_;
+        const double oy = down, oz = back;
         out.x += static_cast<float>(Rrel[1] * oy + Rrel[2] * oz);
         out.y += static_cast<float>(Rrel[4] * oy + Rrel[5] * oz);
         out.z += static_cast<float>(Rrel[7] * oy + Rrel[8] * oz);

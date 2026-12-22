@@ -12,10 +12,14 @@
 #include "camera.h"
 #include "dcs_output.h"
 #include "face_tracker.h"
+#include "fusion.h"
 #include "neural_tracker.h"
 #include "point_tracker.h"
 #include "pose.h"
 #include "settings.h"
+
+// Licht auf dem Gesicht
+enum class Light { kUnknown, kDark, kBright, kGood };
 
 struct TrackStats {
     double fps = 0, cpuCore = 0, cpuTotal = 0;
@@ -39,6 +43,8 @@ struct LiveState {
     float axes[4][2] = {};
     bool paused = false;
     bool zeroHeld = false;
+    Light light = Light::kUnknown;
+    int lightLevel = 0;  // mittlere Helligkeit im Gesicht 0..255
     TrackStats stats;
     std::string cameraInfo;
     std::string error;
@@ -53,7 +59,8 @@ public:
     bool Running() const { return thread_.joinable(); }
     // Bildeinstellungen der laufenden Kamera
     bool CamGet(int p, CamPropInfo& i) const { return Running() && cam_.GetControl(p, i); }
-    bool CamSet(int p, long v, bool a) { return Running() && cam_.SetControl(p, v, a); }
+    bool CamSet(int p, long v) { return Running() && cam_.SetControl(p, v, false); }
+    long CamStartValue(int p, const CamPropInfo& i) const { return cam_.StartValue(p, i); }
     void CamDriverDialog(void* owner) {
         if (Running()) cam_.ShowDriverDialog(owner);
     }
@@ -80,6 +87,8 @@ private:
     FaceTracker tracker_;
     NeuralTracker neural_;   // Modell 4: opentrack-Neuralnet (nur wenn lokal vorhanden)
     bool useNeural_ = false;
+    bool useBoth_ = false;    // Face + Neuralnet zusammen
+    bool camWasAuto_[kNumCamProps] = {};  // beim Beenden für andere Programme zurückstellen
     bool usePoints_ = false;  // IR-Punkte statt Gesicht
     DcsOutput dcs_;
     std::thread thread_;

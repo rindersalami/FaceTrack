@@ -88,10 +88,14 @@ struct NeuralTracker::Impl {
 NeuralTracker::NeuralTracker() = default;
 NeuralTracker::~NeuralTracker() = default;
 
-std::wstring NeuralTracker::PoseFile(const std::wstring& dir) {
+std::wstring NeuralTracker::PoseFile(const std::wstring& dir, bool smallModel) {
     // bevorzugt das große 0.5er Modell, sonst irgendein head-pose*.onnx
     const wchar_t* pref[] = {L"head-pose-0.5-big.onnx", L"head-pose-0.5-small.onnx", L"head-pose-0.2-big.onnx",
                              L"head-pose-0.2-small.onnx"};
+    if (smallModel) {
+        std::swap(pref[0], pref[1]);
+        std::swap(pref[2], pref[3]);
+    }
     for (const wchar_t* n : pref) {
         const std::wstring p = dir + L"\\" + n;
         if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
@@ -108,7 +112,7 @@ bool NeuralTracker::Installed(const std::wstring& dir) {
            !PoseFile(dir).empty();
 }
 
-bool NeuralTracker::Init(const std::wstring& dir, int threads, std::string& error) {
+bool NeuralTracker::Init(const std::wstring& dir, int threads, bool smallModel, std::string& error) {
     impl_.reset();
     Reset();
     if (!Installed(dir)) {
@@ -126,7 +130,7 @@ bool NeuralTracker::Init(const std::wstring& dir, int threads, std::string& erro
         o.AddConfigEntry("session.inter_op.allow_spinning", "0");
         o.AddConfigEntry("session.set_denormal_as_zero", "1");
         const std::wstring locPath = dir + L"\\head-localizer.onnx";
-        const std::wstring posePath = PoseFile(dir);
+        const std::wstring posePath = PoseFile(dir, smallModel);
         im->loc = std::make_unique<Ort::Session>(im->env, locPath.c_str(), o);
         im->pose = std::make_unique<Ort::Session>(im->env, posePath.c_str(), o);
 

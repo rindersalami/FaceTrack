@@ -1,4 +1,5 @@
 #include "camera.h"
+#include "camera_backend.h"
 
 #include <windows.h>
 #include <mfapi.h>
@@ -11,8 +12,10 @@
 #pragma comment(lib, "strmiids.lib")
 #pragma comment(lib, "oleaut32.lib")
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cwctype>
 
 namespace {
 
@@ -61,27 +64,76 @@ void FreeDevices(IMFActivate** devs, UINT32 n) {
 
 }  // namespace
 
+Camera::Camera() = default;
 Camera::~Camera() { Close(); }
+bool Camera::testDevices = false;
 
-std::vector<std::wstring> Camera::ListDevices() {
-    std::vector<std::wstring> out;
+namespace {
+enum class Way { kMf, kDShow, kPs3, kNone };
+struct Device {
+    Way way;
+    std::wstring name;
+    std::wstring id;      // MF: symbolischer Link, DirectShow: Moniker, PS3: Gerätepfad
+    std::string problem;
+};
+
+// Gerätepfad ohne die Kategorie am Ende: Media Foundation und DirectShow hängen verschiedene an
+std::wstring PathKey(std::wstring s) {
+    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s.substr(0, s.find(L"#{"));
+}
+
+std::vector<Device> Enumerate() {
+    std::vector<Device> out;
     IMFActivate** devs = nullptr;
     UINT32 n = 0;
-    if (SUCCEEDED(EnumVideoDevices(&devs, &n))) {
+    if (!Camera::testDevices && SUCCEEDED(EnumVideoDevices(&devs, &n))) {
         for (UINT32 i = 0; i < n; ++i) {
-            WCHAR* name = nullptr;
-            UINT32 len = 0;
-            if (SUCCEEDED(devs[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &len))) {
-                out.emplace_back(name);
-                CoTaskMemFree(name);
-            } else {
-                out.emplace_back(L"(unbekannt)");
-            }
+            auto Text = [&](const GUID& key) {
+                WCHAR* s = nullptr;
+                UINT32 len = 0;
+                std::wstring r;
+                if (SUCCEEDED(devs[i]->GetAllocatedString(key, &s, &len))) r = s;
+                CoTaskMemFree(s);
+                return r;
+            };
+            Device d{Way::kMf, Text(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME),
+                     Text(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK), {}};
+            if (d.name.empty()) d.name = L"Camera";
+            out.push_back(d);
         }
         FreeDevices(devs, n);
     }
+    const size_t mf = out.size();
+    for (const DShowDevice& s : ListDShow()) {
+        bool known = false;  // dieselbe Kamera nicht doppelt zeigen
+        for (size_t i = 0; i < mf; ++i)
+            known |= s.path.empty() ? out[i].name == s.name : PathKey(out[i].id) == PathKey(s.path);
+        if (!known) out.push_back({Way::kDShow, s.name, s.moniker, {}});
+    }
+    for (const UsbCamera& u : ListUsbCameras())
+        out.push_back({u.path.empty() ? Way::kNone : Way::kPs3, u.name, u.path, u.problem});
+    if (Camera::testDevices) out.push_back({Way::kPs3, L"PlayStation Eye (test)", L"test", {}});
     return out;
 }
+}  // namespace
+
+std::vector<std::wstring> Camera::ListDevices() {
+    std::vector<std::wstring> out;
+    for (const Device& d : Enumerate()) out.push_back(d.name);
+    return out;
+}
+
+int Camera::FindDevice(const std::wstring& name, int index) {
+    if (name.empty()) return index;
+    const auto list = ListDevices();
+    if (index >= 0 && index < static_cast<int>(list.size()) && list[index] == name) return index;
+    for (size_t i = 0; i < list.size(); ++i)
+        if (list[i] == name) return static_cast<int>(i);
+    return index;
+}
+
+IUnknown* Camera::Controls() const { return ext_ ? ext_->Controls() : source_; }
 
 namespace {
 // kCam* -> (Kamerasteuerung?, Eigenschaft)
@@ -103,7 +155,9 @@ bool PropTarget(int p, bool& camCtl, long& id) {
 
 bool Camera::GetControl(int p, CamPropInfo& info) const {
     info = CamPropInfo{};
-    if (!source_) return false;
+    if (ext_ && ext_->GetControl(p, info)) return true;
+    IUnknown* const ctl = Controls();
+    if (!ctl) return false;
     bool camCtl;
     long id;
     if (!PropTarget(p, camCtl, id)) return false;
@@ -111,7 +165,7 @@ bool Camera::GetControl(int p, CamPropInfo& info) const {
     HRESULT hr;
     if (camCtl) {
         IAMCameraControl* c = nullptr;
-        if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&c)))) return false;
+        if (FAILED(ctl->QueryInterface(IID_PPV_ARGS(&c)))) return false;
         hr = c->GetRange(id, &mn, &mx, &st, &df, &caps);
         if (SUCCEEDED(hr)) hr = c->Get(id, &val, &flags);
         c->Release();
@@ -120,7 +174,7 @@ bool Camera::GetControl(int p, CamPropInfo& info) const {
         info.isAuto = (flags & CameraControl_Flags_Auto) != 0;
     } else {
         IAMVideoProcAmp* a = nullptr;
-        if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&a)))) return false;
+        if (FAILED(ctl->QueryInterface(IID_PPV_ARGS(&a)))) return false;
         hr = a->GetRange(id, &mn, &mx, &st, &df, &caps);
         if (SUCCEEDED(hr)) hr = a->Get(id, &val, &flags);
         a->Release();
@@ -138,20 +192,29 @@ bool Camera::GetControl(int p, CamPropInfo& info) const {
     return true;
 }
 
+long Camera::StartValue(int p, const CamPropInfo& i) const {
+    if (p != kCamExposure || i.min >= 0) return i.def;
+    // log2 Sekunden: bei 30 fps höchstens 1/32 s, sonst liefert die Kamera weniger Bilder
+    const long v = static_cast<long>(-std::ceil(std::log2(Fps() > 1 ? Fps() : 30.0)));
+    return (std::min)(i.max, (std::max)(i.min, v));
+}
+
 bool Camera::SetControl(int p, long value, bool autoMode) {
-    if (!source_) return false;
+    if (ext_ && ext_->SetControl(p, value)) return true;
+    IUnknown* const ctl = Controls();
+    if (!ctl) return false;
     bool camCtl;
     long id;
     if (!PropTarget(p, camCtl, id)) return false;
     HRESULT hr;
     if (camCtl) {
         IAMCameraControl* c = nullptr;
-        if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&c)))) return false;
+        if (FAILED(ctl->QueryInterface(IID_PPV_ARGS(&c)))) return false;
         hr = c->Set(id, value, autoMode ? CameraControl_Flags_Auto : CameraControl_Flags_Manual);
         c->Release();
     } else {
         IAMVideoProcAmp* a = nullptr;
-        if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&a)))) return false;
+        if (FAILED(ctl->QueryInterface(IID_PPV_ARGS(&a)))) return false;
         hr = a->Set(id, value, autoMode ? VideoProcAmp_Flags_Auto : VideoProcAmp_Flags_Manual);
         a->Release();
     }
@@ -159,12 +222,12 @@ bool Camera::SetControl(int p, long value, bool autoMode) {
 }
 
 void Camera::ShowDriverDialog(void* owner) {
-    if (!source_) return;
+    IUnknown* unk = Controls();
+    if (!unk) return;
     ISpecifyPropertyPages* pp = nullptr;
-    if (FAILED(source_->QueryInterface(IID_PPV_ARGS(&pp)))) return;
+    if (FAILED(unk->QueryInterface(IID_PPV_ARGS(&pp)))) return;
     CAUUID pages{};
     if (SUCCEEDED(pp->GetPages(&pages)) && pages.cElems > 0) {
-        IUnknown* unk = source_;
         OleCreatePropertyFrame(static_cast<HWND>(owner), 0, 0, L"Camera", 1, &unk, pages.cElems, pages.pElems, 0, 0,
                                nullptr);
         CoTaskMemFree(pages.pElems);
@@ -173,9 +236,35 @@ void Camera::ShowDriverDialog(void* owner) {
 }
 
 void Camera::Close() {
+    ext_.reset();
     SafeRelease(reader_);
     if (source_) source_->Shutdown();
     SafeRelease(source_);
+}
+
+size_t ChooseMode(const std::vector<CameraMode>& modes, uint32_t wantWidth, uint32_t wantHeight, double wantFps) {
+    // Besten Modus wählen: Auflösung möglichst nah, fps nicht unter dem Wunsch,
+    // unkomprimiert (NV12/YUY2) bevorzugt, weil dann nichts dekodiert werden muss.
+    const double wantArea = static_cast<double>(wantWidth) * wantHeight;
+    size_t best = 0;
+    double bestScore = -1e300;
+    for (size_t k = 0; k < modes.size(); ++k) {
+        const CameraMode& m = modes[k];
+        const double area = static_cast<double>(m.width) * m.height;
+        if (area <= 0) continue;
+        double score = -std::fabs(std::log(area / wantArea)) * 1000.0;
+        if (m.fps >= wantFps - 0.5) {
+            score -= (m.fps - wantFps);
+        } else {
+            score -= (wantFps - m.fps) * 20.0;
+        }
+        if (m.format == "NV12" || m.format == "YUY2") score += 5.0;
+        if (score > bestScore) {
+            bestScore = score;
+            best = k;
+        }
+    }
+    return best;
 }
 
 bool Camera::Open(int deviceIndex, uint32_t wantWidth, uint32_t wantHeight, double wantFps) {
@@ -183,17 +272,39 @@ bool Camera::Open(int deviceIndex, uint32_t wantWidth, uint32_t wantHeight, doub
     error_.clear();
     modes.clear();
 
-    IMFActivate** devs = nullptr;
-    UINT32 n = 0;
-    if (FAILED(EnumVideoDevices(&devs, &n)) || n == 0) {
-        error_ = "Keine Kamera gefunden";
+    const std::vector<Device> all = Enumerate();
+    if (all.empty()) {
+        error_ = "No camera found";
         return false;
     }
-    HRESULT hr = E_INVALIDARG;
-    if (deviceIndex >= 0 && static_cast<UINT32>(deviceIndex) < n) {
-        hr = devs[deviceIndex]->ActivateObject(IID_PPV_ARGS(&source_));
+    if (deviceIndex < 0 || static_cast<size_t>(deviceIndex) >= all.size()) {
+        error_ = "This camera is not connected";
+        return false;
     }
-    FreeDevices(devs, n);
+    const Device& dev = all[static_cast<size_t>(deviceIndex)];
+    if (dev.way == Way::kNone) {
+        error_ = dev.problem;
+        return false;
+    }
+    if (dev.way != Way::kMf) {
+        ext_ = dev.way == Way::kPs3 ? OpenPs3Eye(dev.id, wantFps, error_)
+                                    : OpenDShow(dev.id, wantWidth, wantHeight, wantFps, error_);
+        if (!ext_) return false;
+        width_ = ext_->width;
+        height_ = ext_->height;
+        fps_ = ext_->fps;
+        modes = ext_->modes;
+        nativeFormat_ = ext_->format;
+        outputFormat_ = "NV12";
+        return true;
+    }
+    HRESULT hr = E_FAIL;
+    IMFActivate** devs = nullptr;
+    UINT32 n = 0;
+    if (SUCCEEDED(EnumVideoDevices(&devs, &n))) {
+        if (static_cast<UINT32>(deviceIndex) < n) hr = devs[deviceIndex]->ActivateObject(IID_PPV_ARGS(&source_));
+        FreeDevices(devs, n);
+    }
     if (FAILED(hr)) {
         error_ = "Could not open the camera (wrong device or in use by another program?)";
         return false;
@@ -201,12 +312,14 @@ bool Camera::Open(int deviceIndex, uint32_t wantWidth, uint32_t wantHeight, doub
 
     // Lässt Media Foundation bei Bedarf MJPG dekodieren und das Format umwandeln.
     IMFAttributes* attr = nullptr;
-    hr = MFCreateAttributes(&attr, 1);
+    hr = MFCreateAttributes(&attr, 2);
     if (SUCCEEDED(hr)) hr = attr->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+    // Kleinere Puffer im Kamera-Weg: Bilder kommen früher an, am Bild selbst ändert sich nichts.
+    if (SUCCEEDED(hr)) attr->SetUINT32(MF_LOW_LATENCY, TRUE);
     if (SUCCEEDED(hr)) hr = MFCreateSourceReaderFromMediaSource(source_, attr, &reader_);
     SafeRelease(attr);
     if (FAILED(hr)) {
-        error_ = "SourceReader konnte nicht erstellt werden";
+        error_ = "Could not read from the camera";
         Close();
         return false;
     }
@@ -233,32 +346,12 @@ bool Camera::Open(int deviceIndex, uint32_t wantWidth, uint32_t wantHeight, doub
         t->Release();
     }
     if (modes.empty()) {
-        error_ = "Kamera meldet keine Videomodi";
+        error_ = "The camera offers no video modes";
         Close();
         return false;
     }
 
-    // Besten Modus wählen: Auflösung möglichst nah, fps nicht unter dem Wunsch,
-    // unkomprimiert (NV12/YUY2) bevorzugt, weil dann nichts dekodiert werden muss.
-    const double wantArea = static_cast<double>(wantWidth) * wantHeight;
-    size_t best = 0;
-    double bestScore = -1e300;
-    for (size_t k = 0; k < modes.size(); ++k) {
-        const CameraMode& m = modes[k];
-        const double area = static_cast<double>(m.width) * m.height;
-        if (area <= 0) continue;
-        double score = -std::fabs(std::log(area / wantArea)) * 1000.0;
-        if (m.fps >= wantFps - 0.5) {
-            score -= (m.fps - wantFps);
-        } else {
-            score -= (wantFps - m.fps) * 20.0;
-        }
-        if (m.format == "NV12" || m.format == "YUY2") score += 5.0;
-        if (score > bestScore) {
-            bestScore = score;
-            best = k;
-        }
-    }
+    const size_t best = ChooseMode(modes, wantWidth, wantHeight, wantFps);
     const CameraMode& chosen = modes[best];
 
     IMFMediaType* native = nullptr;
@@ -266,7 +359,7 @@ bool Camera::Open(int deviceIndex, uint32_t wantWidth, uint32_t wantHeight, doub
     if (SUCCEEDED(hr)) hr = reader_->SetCurrentMediaType(kStream, nullptr, native);
     SafeRelease(native);
     if (FAILED(hr)) {
-        error_ = "Kameramodus konnte nicht gesetzt werden";
+        error_ = "Could not set the camera mode";
         Close();
         return false;
     }
@@ -288,7 +381,7 @@ bool Camera::Open(int deviceIndex, uint32_t wantWidth, uint32_t wantHeight, doub
     IMFMediaType* cur = nullptr;
     hr = reader_->GetCurrentMediaType(kStream, &cur);
     if (FAILED(hr)) {
-        error_ = "Aktuelles Format nicht lesbar";
+        error_ = "Could not read the camera format";
         Close();
         return false;
     }
@@ -316,6 +409,7 @@ bool Camera::ReadGray(std::vector<uint8_t>& gray, int64_t& timestamp100ns) {
 }
 
 bool Camera::ReadFrame(Frame& frame, int64_t& timestamp100ns) {
+    if (ext_) return ext_->Read(frame, timestamp100ns, error_);
     if (!reader_) {
         error_ = "Camera not open";
         return false;
@@ -327,12 +421,12 @@ bool Camera::ReadFrame(Frame& frame, int64_t& timestamp100ns) {
         HRESULT hr = reader_->ReadSample(kStream, 0, &streamIndex, &flags, &ts, &sample);
         if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
             SafeRelease(sample);
-            error_ = "Lesen von der Kamera fehlgeschlagen (Kamera getrennt?)";
+            error_ = "The camera was disconnected";
             return false;
         }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
             SafeRelease(sample);
-            error_ = "Kamera-Stream beendet";
+            error_ = "The camera stopped sending";
             return false;
         }
         if (!sample) continue;  // z. B. Stream-Tick ohne Bild

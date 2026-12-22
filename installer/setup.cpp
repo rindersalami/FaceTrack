@@ -26,7 +26,7 @@ constexpr wchar_t kNpBackup[] = L"FaceTrackPreviousPath";
 constexpr wchar_t kFtKey[] = L"Software\\Freetrack\\FreeTrackClient";  // FreeTrack-Spiele
 constexpr wchar_t kAppClass[] = L"FaceTrackMain";
 constexpr UINT kAppQuit = WM_APP + 3;  // wie in app_main.cpp
-constexpr wchar_t kVersion[] = L"1.3.0";
+constexpr wchar_t kVersion[] = L"1.4.0";
 
 constexpr UINT WM_SETUP_PROGRESS = WM_APP + 10;
 constexpr UINT WM_SETUP_DONE = WM_APP + 11;

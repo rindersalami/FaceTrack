@@ -79,5 +79,40 @@ int main() {
         }
     }
     std::printf("Groesster Winkelfehler: %.2f Grad\n", worst);
-    return worst < 3 ? 0 : 1;
+
+    // Mit Reflexen: feste und wandernde helle Punkte, eine Lampe, ein heller Streifen, starkes Neigen
+    double worst2 = 0;
+    int lost = 0, total = 0;
+    float ms = 0;
+    for (int model = 0; model < 2; ++model) {
+        PointPose pose;
+        pose.SetCamera(fx, w / 2.0, h / 2.0);
+        for (int s = 0; s <= 300; ++s) {
+            const double yaw = 40 * std::sin(s * 0.05), pitch = 15 * std::sin(s * 0.035), roll = 25 * std::sin(s * 0.03);
+            const double t[3] = {8 * std::sin(s * 0.045), -4 * std::sin(s * 0.03), 60 + 12 * std::sin(s * 0.04)};
+            Frame f = Render(model, yaw, pitch, roll, t, fx, w, h);
+            auto box = [&](int x, int y, int bw, int bh) {
+                for (int yy = y; yy < y + bh; ++yy)
+                    for (int xx = x; xx < x + bw; ++xx)
+                        if (xx >= 0 && yy >= 0 && xx < w && yy < h) f.y[static_cast<size_t>(yy) * w + xx] = 250;
+            };
+            box(120, 90, 4, 4);
+            box(500 + static_cast<int>(40 * std::sin(s * 0.1)), 380, 5, 5);
+            box(20, 20, 90, 80);   // Lampe
+            box(200, 440, 90, 3);  // Streifen
+            const PointResult p = det.Detect(f, 50);
+            HeadPose o;
+            ++total;
+            ms = (std::max)(ms, p.ms);
+            if (!pose.Solve(p, model, o)) {
+                ++lost;
+                continue;
+            }
+            worst2 = (std::max)(worst2, (std::max)({std::fabs(o.yaw - yaw), std::fabs(o.pitch - pitch), std::fabs(o.roll - roll)}));
+        }
+    }
+    std::printf("Mit Reflexen: groesster Fehler %.2f Grad, verloren %d von %d Bildern, hoechstens %.2f ms\n", worst2, lost, total, ms);
+    const bool ok = worst < 3 && worst2 < 3 && lost < 5;
+    std::printf(ok ? "OK\n" : "FEHLER\n");
+    return ok ? 0 : 1;
 }

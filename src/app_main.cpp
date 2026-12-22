@@ -87,22 +87,10 @@ enum Id {
     // Glättung
     IdSmoothRot = 240,
     IdSmoothPos,
-    IdSteady,
-    IdReactRot,
-    IdReactPos,
-    IdFilterMode,
-    IdSimple,
-    IdAccRot,
-    IdAccPos,
-    IdAccDz,
-    IdPredict,
-    IdNeck,
     IdAutoProfile,
-    IdLeanView,
     IdTracker,
     IdPointModel,
     IdPointThresh,
-    IdSteadyBack,
     IdProfileGame,
     // Tasten
     IdKeyCenter = 260,
@@ -113,7 +101,6 @@ enum Id {
     // Tray-Menü
     IdMenuOpen = 300,
     IdCamSlider = 400,  // 400..407
-    IdCamAuto = 410,    // 410..417
     IdCamPower = 420,
     IdCamDefaults,
     IdCamDriver,
@@ -122,6 +109,9 @@ enum Id {
     IdMenuCenter,
     IdMenuFreeze,
     IdMenuExit,
+    // Filter: Auswahl und die Regler von Custom (Reihenfolge wie kCust)
+    IdFilterMode = 440,
+    IdCustFirst = 450,  // 450..457
 };
 
 enum Page { kPageAxes, kPageSmoothing, kPageHotkeys, kPageCamera, kPageImage, kPageProfiles, kNumPages };
@@ -169,20 +159,22 @@ const Card kCards[] = {
     {{20, 716, 540, 760}, nullptr},
 };
 
-// Tracker und die Filter, die dazu passen (Gesichtspunkte zittern zu stark für Progressive)
-const wchar_t* const kTrackerNames[] = {L"Face", L"Neural net", L"IR points"};
-const wchar_t* const kFilterNames[] = {L"Adaptive", L"Easy", L"Progressive"};
-std::vector<int> FiltersFor(int tracker) {
-    if (tracker == 2) return {2, 0};
-    if (tracker == 1) return {0, 1, 2};
-    return {0, 1};
-}
+// Reihenfolge in der Auswahl; id = Settings::tracker
+struct TrackerInfo {
+    int id;
+    const wchar_t* name;
+};
+const TrackerInfo kTrackers[] = {{0, L"Face Track"}, {1, L"Neuralnet Track"},
+                                 {3, L"Face + Neuralnet Track"}, {2, L"IR Track"}};
+bool NeedsNeural(int tracker) { return tracker == 1 || tracker == 3; }
+bool UsesFace(int tracker) { return tracker == 0 || tracker == 3; }
 const RECT kStatsRect = {20, 548, 540, 644};
 const RECT kHeaderRect = {0, 0, kMainW, 64};
 
 // Einstellungen: Bereiche
 constexpr int kTabsBottom = 46;    // Reiter oben, darunter eine feine Linie
 constexpr int kL = 24, kR = 1076;  // Inhalt links/rechts
+constexpr int kCustW = 500;        // Filter-Seite Custom: zwei Spalten
 constexpr int kGraphW = kR - kL - 176, kGraphH = 270;  // Kurven-Graphen
 constexpr int kGraphY[2] = {126, 406};                // - Seite, + Seite
 constexpr int kSideX = kL + kGraphW + 16;        // Spalte rechts neben den Graphen
@@ -219,6 +211,25 @@ struct App {
     int zCount = 0;
 };
 App g;
+
+const wchar_t* const kFilterNames[] = {L"Easy", L"Custom"};
+struct CustomSlider {
+    int Settings::Custom::*value;
+    const wchar_t* cap;
+    const wchar_t* info;
+};
+const CustomSlider kCust[] = {
+    {&Settings::Custom::smoothRot, L"Rotation smoothing", L"Yaw, pitch, roll.  Right = calmer, a bit more delay."},
+    {&Settings::Custom::reactRot, L"Rotation reaction", L"Right = fast turns come through more directly."},
+    {&Settings::Custom::smoothPos, L"Movement smoothing", L"X, Y, Z.  Right = calmer, a bit more delay."},
+    {&Settings::Custom::reactPos, L"Movement reaction", L"Right = fast leaning comes through more directly."},
+    {&Settings::Custom::steady, L"Steady when still", L"Right = less shake while you hold still."},
+    {&Settings::Custom::zoomCalm, L"Steady when zoomed", L"Right = calmer turning when you lean in."},
+    {&Settings::Custom::centerCalm, L"Steady in the center", L"Right = calmer turning while you look ahead."},
+    {&Settings::Custom::predict, L"Prediction", L"Hides camera delay.  0 = off, too high overshoots."}};
+constexpr int kNumCust = sizeof(kCust) / sizeof(kCust[0]);
+int CustX(int i) { return i < 4 ? kL : kR - kCustW; }
+int CustY(int i) { return 104 + (i % 4) * 96; }
 
 RECT Scaled(const RECT& r) { return {S(r.left), S(r.top), S(r.right), S(r.bottom)}; }
 
@@ -355,7 +366,7 @@ void ShowMainWindow() {
 }
 
 void ShowPage(int p);
-void ShowFilterCtls();
+void ShowModeCtls();
 void ShowSettings(int page = -1) {
     if (!g.set) return;
     if (page >= 0) ShowPage(page);
@@ -557,23 +568,9 @@ void FillFov() {
     g.loading = false;
 }
 
-void FillFilters() {
-    HWND c = Ctl(IdFilterMode);
-    if (!c) return;
-    const bool was = g.loading;
-    g.loading = true;
-    SendMessageW(c, CB_RESETCONTENT, 0, 0);
-    const auto list = FiltersFor(g.s.tracker);
-    int sel = 0;
-    for (size_t i = 0; i < list.size(); ++i) {
-        std::wstring t = kFilterNames[list[i]];
-        if (i == 0) t += L" (recommended)";
-        const LRESULT k = SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.c_str()));
-        SendMessageW(c, CB_SETITEMDATA, k, list[i]);
-        if (list[i] == g.s.filterMode) sel = static_cast<int>(i);
-    }
-    SendMessageW(c, CB_SETCURSEL, sel, 0);
-    g.loading = was;
+void SelectTracker() {
+    for (int i = 0; i < 4; ++i)
+        if (kTrackers[i].id == g.s.tracker) SendMessageW(Ctl(IdTracker), CB_SETCURSEL, i, 0);
 }
 
 void FillModels() {
@@ -594,34 +591,33 @@ void LoadKeys() {
     ui::KeySet(Ctl(IdKeyToggle2), g.s.keyToggle2);
 }
 
+void FillDevices() {
+    HWND dev = Ctl(IdDevice);
+    const auto list = Camera::ListDevices();
+    static std::vector<std::wstring> shown;
+    if (list != shown || SendMessageW(dev, CB_GETCOUNT, 0, 0) != static_cast<LRESULT>(list.size())) {
+        SendMessageW(dev, CB_RESETCONTENT, 0, 0);
+        for (const auto& n : list) SendMessageW(dev, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(n.c_str()));
+        shown = list;
+    }
+    SendMessageW(dev, CB_SETCURSEL, Camera::FindDevice(g.s.deviceName, g.s.device), 0);
+}
+
 void LoadControls() {
     g.loading = true;
     ui::ToggleSet(Ctl(IdHideCam), g.s.hideCamera);
     ui::SliderSet(Ctl(IdSmoothRot), g.s.smoothRot);
     ui::SliderSet(Ctl(IdSmoothPos), g.s.smoothPos);
-    ui::SliderSet(Ctl(IdSteady), g.s.steady);
-    ui::SliderSet(Ctl(IdReactRot), g.s.reactRot);
-    ui::SliderSet(Ctl(IdReactPos), g.s.reactPos);
-    SendMessageW(Ctl(IdTracker), CB_SETCURSEL, g.s.tracker, 0);
-    FillFilters();
+    SelectTracker();
+    SendMessageW(Ctl(IdFilterMode), CB_SETCURSEL, g.s.filterMode, 0);
+    for (int i = 0; i < kNumCust; ++i) ui::SliderSet(Ctl(IdCustFirst + i), g.s.custom.*kCust[i].value);
     SendMessageW(Ctl(IdPointModel), CB_SETCURSEL, g.s.pointModel, 0);
     ui::SliderSet(Ctl(IdPointThresh), g.s.pointThreshold);
-    ui::SliderSet(Ctl(IdSimple), g.s.simple);
-    ui::SliderSet(Ctl(IdAccRot), g.s.accRot);
-    ui::SliderSet(Ctl(IdAccPos), g.s.accPos);
-    ui::SliderSet(Ctl(IdAccDz), g.s.accDz);
-    ui::SliderSet(Ctl(IdPredict), g.s.predict);
-    ui::ToggleSet(Ctl(IdNeck), g.s.neck > 0);
-    ui::ToggleSet(Ctl(IdLeanView), g.s.leanFollowsView);
-    ui::ToggleSet(Ctl(IdSteadyBack), g.s.steadyBack);
     ui::ToggleSet(Ctl(IdAutoProfile), g.s.autoProfile);
-    ShowFilterCtls();
+    ShowModeCtls();
     LoadKeys();
 
-    HWND dev = Ctl(IdDevice);
-    SendMessageW(dev, CB_RESETCONTENT, 0, 0);
-    for (const auto& n : Camera::ListDevices()) SendMessageW(dev, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(n.c_str()));
-    SendMessageW(dev, CB_SETCURSEL, g.s.device, 0);
+    FillDevices();
     FillModels();
     g.loading = false;
     FillFov();
@@ -834,7 +830,7 @@ void SwitchProfile(const std::wstring& name) {
     Settings n;
     n.Load(ProfilePath(name));
     KeepGlobal(n, g.s);
-    const bool restart = n.device != g.s.device || n.model != g.s.model || n.tracker != g.s.tracker;
+    const bool restart = n.device != g.s.device || n.deviceName != g.s.deviceName || n.model != g.s.model || n.tracker != g.s.tracker;
     g.s = n;
     g.profile = name;
     g.engine.UpdateSettings(g.s);
@@ -967,6 +963,16 @@ void Pill(HDC dc, RECT r, const std::wstring& text, COLORREF dot, COLORREF fg) {
     ui::Text(dc, text, r, ui::fSmall, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 }
 
+// Licht auf dem Gesicht: sagen, was zu tun ist
+const wchar_t* LightText(Light l) {
+    switch (l) {
+        case Light::kDark: return L"Too dark \x2013 more light or more Gain";
+        case Light::kBright: return L"Too bright \x2013 less light or less Gain";
+        case Light::kGood: return L"Light perfect";
+        default: return L"";
+    }
+}
+
 void PaintPreview(HWND h) {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(h, &ps);
@@ -1050,7 +1056,7 @@ void PaintPreview(HWND h) {
         tag = L"Frozen";
         tagCol = ui::C.accent;
     } else if (!st.face.found) {
-        tag = g.s.tracker == 2 ? L"Looking for the LEDs \x2026" : L"Looking for your face \x2026";
+        tag = g.s.tracker == 2 ? L"Looking for the IR points \x2026" : L"Looking for your face \x2026";
         tagCol = ui::C.warn;
     } else {
         tag = L"Tracking";
@@ -1064,12 +1070,22 @@ void PaintPreview(HWND h) {
         RECT pr{S(14), S(14), S(14) + sz.cx + S(40), S(14) + S(28)};
         Pill(mem, pr, tag, tagCol, ui::C.text);
     }
+    // Licht oben rechts
+    if (g.engine.Running() && st.light != Light::kUnknown) {
+        const std::wstring lt = LightText(st.light);
+        SIZE sz{};
+        HGDIOBJ of = SelectObject(mem, ui::fSmall);
+        GetTextExtentPoint32W(mem, lt.c_str(), static_cast<int>(lt.size()), &sz);
+        SelectObject(mem, of);
+        RECT pr{cw - S(14) - sz.cx - S(40), S(14), cw - S(14), S(14) + S(28)};
+        Pill(mem, pr, lt.c_str(), st.light == Light::kGood ? ui::C.good : ui::C.warn, ui::C.text);
+    }
 
     // Leere Zustände mittig: kurz sagen, was los ist und was hilft
     auto EmptyState = [&](const wchar_t* title, const std::wstring& hint) {
         RECT tr{S(32), ch / 2 - S(34), cw - S(32), ch / 2 - S(8)};
         ui::Text(mem, title, tr, ui::fCaption, ui::C.text, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-        RECT hr{S(40), ch / 2 - S(2), cw - S(40), ch / 2 + S(54)};
+        RECT hr{S(40), ch / 2 - S(2), cw - S(40), ch / 2 + S(90)};
         ui::Text(mem, hint, hr, ui::fSmall, ui::C.dim, DT_CENTER | DT_WORDBREAK);
     };
     if (!g.engine.Running() && g_userStopped) {
@@ -1079,10 +1095,10 @@ void PaintPreview(HWND h) {
         if (e.empty()) {
             EmptyState(L"Starting camera \x2026", L"");
         } else {
-            EmptyState(L"Camera not available", e + L"\nClose other apps using it, or pick another camera in Settings.");
+            EmptyState(L"Camera not available", e + L"\nYou can pick another camera in Settings.");
         }
     } else if (!st.face.found && !st.paused && (g.s.hideCamera || st.w == 0)) {
-        if (g.s.tracker == 2) EmptyState(L"No LEDs found", L"The camera needs to see exactly 3 bright points.");
+        if (g.s.tracker == 2) EmptyState(L"No IR points found", L"The camera needs to see all 3 points.");
         else EmptyState(L"No face found", L"Sit in front of the camera with light on your face.");
     }
 
@@ -1160,14 +1176,9 @@ void RefreshCamPage() {
             if (onPage) ShowWindow(c, i.supported ? SW_SHOW : SW_HIDE);
             continue;
         }
-        HWND s = Ctl(IdCamSlider + p), a = Ctl(IdCamAuto + p);
+        HWND s = Ctl(IdCamSlider + p);
         if (i.supported) ui::SliderSet(s, CamToSlider(i, i.value));
-        ui::ToggleSet(a, i.isAuto);
-        if (onPage) {
-            ShowWindow(s, i.supported ? SW_SHOW : SW_HIDE);
-            ShowWindow(a, i.supported && i.canAuto ? SW_SHOW : SW_HIDE);
-        }
-        EnableWindow(s, !i.isAuto);
+        if (onPage) ShowWindow(s, i.supported ? SW_SHOW : SW_HIDE);
     }
     if (onPage) {
         ShowWindow(Ctl(IdCamDefaults), g.engine.Running() ? SW_SHOW : SW_HIDE);
@@ -1178,14 +1189,13 @@ void RefreshCamPage() {
 }
 
 // Wert an die Kamera geben und im Profil merken
-void SetCam(int p, long v, bool autoMode) {
-    if (!g.engine.CamSet(p, v, autoMode)) {
+void SetCam(int p, long v) {
+    if (!g.engine.CamSet(p, v)) {
         RefreshCamPage();
         return;
     }
     g.s.camSet[p] = true;
     g.s.camValue[p] = static_cast<int>(v);
-    g.s.camAuto[p] = autoMode;
     SettingsChanged();
     RefreshCamPage();
 }
@@ -1193,7 +1203,7 @@ void SetCam(int p, long v, bool autoMode) {
 void CamDefaults() {
     for (int p = 0; p < kNumCamProps; ++p) {
         const CamPropInfo& i = g.cam[p];
-        if (i.supported) g.engine.CamSet(p, i.def, i.canAuto && p == kCamExposure);
+        if (i.supported) g.engine.CamSet(p, g.engine.CamStartValue(p, i));
         g.s.camSet[p] = false;
     }
     SettingsChanged();
@@ -1241,27 +1251,14 @@ void PaintImage(HWND h) {
         }
         StretchDIBits(mem, dx, dy, dw, dh, 0, 0, static_cast<int>(w), static_cast<int>(hh), px,
                       reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, SRCCOPY);
-        // Belichtung beurteilen: Mittelwert, zu dunkel / zu hell
-        uint64_t sum = 0;
-        size_t dark = 0, bright = 0;
-        const size_t n = static_cast<size_t>(w) * hh;
-        for (size_t i = 0; i < n; i += 3) {
-            const uint8_t v = st.gray[i];
-            sum += v;
-            dark += v < 16;
-            bright += v > 245;
+        if (st.light != Light::kUnknown) {
+            const bool good = st.light == Light::kGood;
+            const std::wstring lt = std::wstring(LightText(st.light)) + L"   \x00B7   Brightness " + std::to_wstring(st.lightLevel) + L" / 255";
+            RECT band{0, rc.bottom - S(28), rc.right, rc.bottom};
+            ui::FillRoundAlpha(mem, band, 0, RGB(0, 0, 0), 170);
+            RECT tr{band.left + S(10), band.top, band.right - S(10), band.bottom};
+            ui::Text(mem, lt, tr, ui::fSmall, good ? ui::C.good : ui::C.warn, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
-        const size_t cnt = (n + 2) / 3;
-        const int avg = static_cast<int>(sum / cnt);
-        const int dPct = static_cast<int>(100 * dark / cnt), bPct = static_cast<int>(100 * bright / cnt);
-        const bool good = avg >= 70 && avg <= 180 && dPct < 15 && bPct < 5;
-        wchar_t t[160];
-        swprintf_s(t, L"Brightness %d / 255   \x00B7   too dark %d %%   \x00B7   too bright %d %%   \x2013   %s", avg, dPct, bPct,
-                   good ? L"looks good" : avg < 70 ? L"too dark" : avg > 180 ? L"too bright" : L"uneven light");
-        RECT band{0, rc.bottom - S(28), rc.right, rc.bottom};
-        ui::FillRoundAlpha(mem, band, 0, RGB(0, 0, 0), 170);
-        RECT tr{band.left + S(10), band.top, band.right - S(10), band.bottom};
-        ui::Text(mem, t, tr, ui::fSmall, good ? ui::C.good : ui::C.warn, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         for (int i = 0; i < st.face.numPoints; ++i)
             ui::Dot(mem, dx + static_cast<int>(st.face.px[i] * scale), dy + static_cast<int>(st.face.py[i] * scale), S(5),
                     st.face.found ? ui::C.good : ui::C.warn);
@@ -1416,7 +1413,7 @@ void PaintMain(HWND h) {
 
     // Profil-Leiste
     ui::Caption(mem, L"Tracker", RECT{S(36), S(668), S(110), S(696)}, ui::C.text);
-    ui::Caption(mem, L"Filter", RECT{S(298), S(668), S(352), S(696)}, ui::C.text);
+    ui::Caption(mem, L"Filter", RECT{S(326), S(668), S(376), S(696)}, ui::C.text);
     ui::Caption(mem, L"Profile", RECT{S(36), S(724), S(110), S(752)}, ui::C.text);
 }
 
@@ -1444,9 +1441,10 @@ void CreateMainControls() {
     ui::Button(g.wnd, IdCenter, L"Center", 298, 487, 110, 32, ui::kPrimary);
     ui::Button(g.wnd, IdPause, L"Stop", 414, 487, 110, 32);
 
-    ui::Combo(g.wnd, IdTracker, 112, 667, 170, 30);
-    ui::Combo(g.wnd, IdFilterMode, 352, 667, 172, 30);
-    for (const wchar_t* t : kTrackerNames) SendMessageW(Ctl(IdTracker), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+    ui::Combo(g.wnd, IdTracker, 112, 667, 200, 30);
+    ui::Combo(g.wnd, IdFilterMode, 376, 667, 148, 30);
+    for (const wchar_t* t : kFilterNames) SendMessageW(Ctl(IdFilterMode), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+    for (const TrackerInfo& t : kTrackers) SendMessageW(Ctl(IdTracker), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.name));
     ui::Combo(g.wnd, IdProfile, 112, 723, 260, 30);
     ui::Button(g.wnd, IdOpenSettings, L"Settings  \u203A", 384, 722, 140, 32);
 }
@@ -1458,7 +1456,7 @@ void ShowPage(int p) {
     for (int i = 0; i < kNumPages; ++i) ui::ButtonSetSelected(Ctl(IdNavFirst + i), i == p);
     for (const auto& [page, h] : g.pageCtls) ShowWindow(h, page == p ? SW_SHOW : SW_HIDE);
     if (p == kPageImage) RefreshCamPage();
-    ShowFilterCtls();
+    ShowModeCtls();
     InvalidateRect(g.set, nullptr, FALSE);
 }
 
@@ -1490,37 +1488,19 @@ void PaintSettings(HWND h) {
             break;
         }
         case kPageSmoothing: {
-            Cap(mem, kL, 58, 400, kFilterNames[g.s.filterMode]);
-            static const wchar_t* kModeInfo[] = {
-                L"Steady when still, direct when moving.", L"Adaptive with one slider.",
-                L"Small moves slowed a lot, big moves fast."};
-            Para(mem, kL, 84, kR - kL, 20, std::wstring(kModeInfo[g.s.filterMode]) + L"  Change it in the main window.");
-            struct Row {
-                const wchar_t* cap;
-                const wchar_t* info;
-            };
-            static const Row kFt[] = {
-                {L"Rotation", L"Right = calmer, a bit more delay."},
-                {L"Position", L"Right = calmer leaning."},
-                {L"Reaction", L"Right = fast moves come through more directly."},
-                {L"Steady when still", L"Right = less shake while you hold still."}};
-            static const Row kSimple[] = {{L"Smoothing", L"Left = direct, right = calm."}};
-            static const Row kAcc[] = {
-                {L"Rotation", L"Right = calmer."},
-                {L"Position", L"Right = calmer."},
-                {L"Dead zone", L"Smaller moves are ignored."}};
-            const Row* rows = g.s.filterMode == 1 ? kSimple : g.s.filterMode == 2 ? kAcc : kFt;
-            const int n = g.s.filterMode == 1 ? 1 : g.s.filterMode == 2 ? 3 : 4;
-            for (int i = 0; i < n; ++i) {
-                Cap(mem, kL, 130 + i * 74, 400, rows[i].cap);
-                Para(mem, kL, 182 + i * 74, kR - kL, 20, rows[i].info);
+            if (g.s.filterMode == 1) {
+                Para(mem, kL, 58, kR - kL, 20, L"Set everything yourself.");
+                for (int k = 0; k < kNumCust; ++k) {
+                    Cap(mem, CustX(k), CustY(k), kCustW, kCust[k].cap);
+                    Para(mem, CustX(k), CustY(k) + 52, kCustW, 20, kCust[k].info);
+                }
+            } else {
+                Para(mem, kL, 58, kR - kL, 20, L"Left = direct, right = calm.  Fast moves always come through.");
+                Cap(mem, kL, 104, 400, L"Rotation");
+                Para(mem, kL, 156, kR - kL, 20, L"Yaw, pitch, roll.");
+                Cap(mem, kL, 200, 400, L"Movement");
+                Para(mem, kL, 252, kR - kL, 20, L"X, Y, Z.");
             }
-            Cap(mem, kL, 516, 400, L"Prediction");
-            Para(mem, kL, 568, kR - kL, 20,
-                 L"Hides camera delay.  0 = off, too high overshoots.");
-            Para(mem, 300, 607, kR - 300, 20, L"Turning your head no longer moves the view sideways.");
-            Para(mem, 300, 657, kR - 300, 20, L"Leaning moves the view in the direction you look in the game.");
-            Para(mem, 300, 707, kR - 300, 20, L"Leaning fades out when you look far behind.");
             break;
         }
         case kPageHotkeys: {
@@ -1547,12 +1527,12 @@ void PaintSettings(HWND h) {
             if (g.s.tracker == 2) {
                 Cap(mem, kL, 250, 300, L"IR model");
                 Cap(mem, 360, 250, 300, L"Threshold");
-                Para(mem, kL, 306, kR - kL, 20, L"Lower the exposure until only the LEDs are bright, then raise the threshold.");
-            } else if (g.s.tracker == 1) {
+                Para(mem, kL, 306, kR - kL, 20, L"Lower the exposure until only the IR points are bright, then raise the threshold.");
+            } else if (!UsesFace(g.s.tracker)) {
                 Cap(mem, kL, 250, 300, L"Model");
-                Para(mem, kL, 276, kR - kL, 20, L"Neural net: no options.");
+                Para(mem, kL, 276, kR - kL, 20, L"Neuralnet Track: no options.");
             } else {
-                Cap(mem, kL, 250, 300, L"Model");
+                Cap(mem, kL, 250, 300, L"Face model");
                 Para(mem, kL, 306, kR - kL, 20, L"Higher = steadier, a bit more CPU.");
             }
             Cap(mem, kL, 344, 300, L"Field of view");
@@ -1572,15 +1552,15 @@ void PaintSettings(HWND h) {
                 const int y = kCamRowY + p * kCamRowH;
                 const CamPropInfo& i = g.cam[p];
                 Cap(mem, kCamX, y, 300, kCamNames[p]);
-                RECT vr{S(kCamX + 300), S(y), S(kCamX + 380), S(y + 20)};
+                RECT vr{S(kR - 100), S(y), S(kR), S(y + 20)};
                 if (i.supported)
-                    ui::Text(mem, i.isAuto ? L"auto" : CamValueText(p, i), vr, ui::fBold, ui::C.text,
+                    ui::Text(mem, CamValueText(p, i), vr, ui::fBold, ui::C.text,
                              DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 else
                     Label(mem, kCamX, y + 26, 380, L"not available");
             }
             Para(mem, kImgX, kImgY + kImgH + 16, kImgW, 200,
-                 L"Tips:  Light from the front.  Exposure: auto off and short, raise Gain instead.  "
+                 L"Tips:  Light from the front.  Keep Exposure short, a long one lowers the fps.  Too dark: more Gain.  "
                  L"Anti-flicker: 50 Hz in Europe.");
             break;
         }
@@ -1628,15 +1608,10 @@ void CreateSettingsControls() {
 
     // Glättung
     {
-        const int ft[] = {IdSmoothRot, IdSmoothPos, IdReactRot, IdSteady};
-        for (int i = 0; i < 4; ++i) OnPage(kPageSmoothing, ui::Slider(w, ft[i], kL, 152 + i * 74, kR - kL, 30));
-        OnPage(kPageSmoothing, ui::Slider(w, IdSimple, kL, 152, kR - kL, 30));
-        const int ac[] = {IdAccRot, IdAccPos, IdAccDz};
-        for (int i = 0; i < 3; ++i) OnPage(kPageSmoothing, ui::Slider(w, ac[i], kL, 152 + i * 74, kR - kL, 30));
-        OnPage(kPageSmoothing, ui::Slider(w, IdPredict, kL, 538, kR - kL, 30));
-        OnPage(kPageSmoothing, ui::Toggle(w, IdNeck, L"Neck pivot", kL, 602, 200, 30));
-    OnPage(kPageSmoothing, ui::Toggle(w, IdLeanView, L"Lean follows view", kL, 652, 220, 30));
-    OnPage(kPageSmoothing, ui::Toggle(w, IdSteadyBack, L"Steady when looking back", kL, 702, 260, 30));
+        OnPage(kPageSmoothing, ui::Slider(w, IdSmoothRot, kL, 126, kR - kL, 30));
+        OnPage(kPageSmoothing, ui::Slider(w, IdSmoothPos, kL, 222, kR - kL, 30));
+        for (int i = 0; i < kNumCust; ++i)
+            OnPage(kPageSmoothing, ui::Slider(w, IdCustFirst + i, CustX(i), CustY(i) + 22, kCustW, 30));
     }
 
     // Tasten
@@ -1652,7 +1627,7 @@ void CreateSettingsControls() {
     OnPage(kPageCamera, ui::Combo(w, IdModel, kL, 270, kR - kL, 30));
     {
         HWND pm = OnPage(kPageCamera, ui::Combo(w, IdPointModel, kL, 270, 300, 30));
-        for (const wchar_t* t : {L"Clip  \x00B7  3 LEDs on the side", L"Cap  \x00B7  3 LEDs on the peak"})
+        for (const wchar_t* t : {L"Clip  \x00B7  3 points on the side", L"Cap  \x00B7  3 points on the peak"})
             SendMessageW(pm, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
         OnPage(kPageCamera, ui::Slider(w, IdPointThresh, 360, 270, kR - 360, 30));
     }
@@ -1681,8 +1656,7 @@ void CreateSettingsControls() {
                 OnPage(kPageImage, ui::Combo(w, IdCamPower, kCamX, y, 200, 30));
                 continue;
             }
-            ui::SliderHideValue(OnPage(kPageImage, ui::Slider(w, IdCamSlider + p, kCamX, y, 380, 30)));
-            OnPage(kPageImage, ui::Toggle(w, IdCamAuto + p, L"Auto", kCamX + 396, y, 100, 30));
+            ui::SliderHideValue(OnPage(kPageImage, ui::Slider(w, IdCamSlider + p, kCamX, y, kR - kCamX, 30)));
         }
         const int by = kCamRowY + kNumCamProps * kCamRowH + 8;
         OnPage(kPageImage, ui::Button(w, IdCamDefaults, L"Camera defaults", kCamX, by, 170, 32));
@@ -1698,20 +1672,16 @@ void CreateSettingsControls() {
     OnPage(kPageProfiles, ui::Button(w, IdProfileGame, L"Save for connected game", kL, 410, 260, 34));
 }
 
-// Nur die Regler der gewählten Filterart zeigen
-void ShowFilterCtls() {
+// Nur zeigen, was zum gewählten Tracker und Filter gehört
+void ShowModeCtls() {
     if (!g.set) return;
-    const bool on = g.page == kPageSmoothing;
-    const int m = g.s.filterMode;
-    ShowWindow(Ctl(IdReactPos), SW_HIDE);  // eine "Reaction" für Drehung und Position
+    const bool flt = g.page == kPageSmoothing, custom = g.s.filterMode == 1;
+    for (int id : {IdSmoothRot, IdSmoothPos}) ShowWindow(Ctl(id), flt && !custom ? SW_SHOW : SW_HIDE);
+    for (int i = 0; i < kNumCust; ++i) ShowWindow(Ctl(IdCustFirst + i), flt && custom ? SW_SHOW : SW_HIDE);
     const bool cam = g.page == kPageCamera;
-    ShowWindow(Ctl(IdModel), cam && g.s.tracker == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(Ctl(IdModel), cam && UsesFace(g.s.tracker) ? SW_SHOW : SW_HIDE);
     ShowWindow(Ctl(IdPointModel), cam && g.s.tracker == 2 ? SW_SHOW : SW_HIDE);
     ShowWindow(Ctl(IdPointThresh), cam && g.s.tracker == 2 ? SW_SHOW : SW_HIDE);
-    for (int id : {IdSmoothRot, IdReactRot, IdSmoothPos, IdSteady})
-        ShowWindow(Ctl(id), on && m == 0 ? SW_SHOW : SW_HIDE);
-    ShowWindow(Ctl(IdSimple), on && m == 1 ? SW_SHOW : SW_HIDE);
-    for (int id : {IdAccRot, IdAccPos, IdAccDz}) ShowWindow(Ctl(id), on && m == 2 ? SW_SHOW : SW_HIDE);
 }
 
 // ---------- Befehle ----------
@@ -1720,17 +1690,17 @@ void OnCommand(int id, int code) {
     if (g.loading) return;
     if (id >= IdCamSlider && id < IdCamSlider + kNumCamProps && code == ui::kSliderChanged) {
         const int p = id - IdCamSlider;
-        if (g.cam[p].supported) SetCam(p, CamFromSlider(g.cam[p], ui::SliderGet(Ctl(id))), false);
+        if (g.cam[p].supported) SetCam(p, CamFromSlider(g.cam[p], ui::SliderGet(Ctl(id))));
         return;
     }
-    if (id >= IdCamAuto && id < IdCamAuto + kNumCamProps && code == BN_CLICKED) {
-        const int p = id - IdCamAuto;
-        if (g.cam[p].supported) SetCam(p, g.cam[p].value, ui::ToggleGet(Ctl(id)));
+    if (id >= IdCustFirst && id < IdCustFirst + kNumCust && code == ui::kSliderChanged) {
+        g.s.custom.*kCust[id - IdCustFirst].value = ui::SliderGet(Ctl(id));
+        SettingsChanged();
         return;
     }
     if (id == IdCamPower && code == CBN_SELCHANGE) {
         const int sel = static_cast<int>(SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0));
-        if (sel >= 0 && g.cam[kCamPowerLine].supported) SetCam(kCamPowerLine, g.cam[kCamPowerLine].min + sel, false);
+        if (sel >= 0 && g.cam[kCamPowerLine].supported) SetCam(kCamPowerLine, g.cam[kCamPowerLine].min + sel);
         return;
     }
     if (id == IdCamDefaults && code == BN_CLICKED) {
@@ -1742,10 +1712,10 @@ void OnCommand(int id, int code) {
         // was im Treiber-Fenster geändert wurde, ins Profil übernehmen
         for (int p = 0; p < kNumCamProps; ++p) {
             CamPropInfo i;
-            if (g.engine.CamGet(p, i) && (i.value != g.cam[p].value || i.isAuto != g.cam[p].isAuto)) {
+            if (g.engine.CamGet(p, i) && (i.value != g.cam[p].value || i.isAuto)) {
+                if (i.isAuto) g.engine.CamSet(p, i.value);  // Automatik bleibt aus
                 g.s.camSet[p] = true;
                 g.s.camValue[p] = static_cast<int>(i.value);
-                g.s.camAuto[p] = i.isAuto;
             }
         }
         SettingsChanged();
@@ -1784,25 +1754,32 @@ void OnCommand(int id, int code) {
             break;
         case IdTracker:
             if (code == CBN_SELCHANGE) {
-                const int sel = static_cast<int>(SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0));
-                if (sel == 1 && !ModelInstalled(4)) {
+                const LRESULT i = SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0);
+                if (i < 0 || i > 3) break;
+                const int sel = kTrackers[i].id;
+                if (NeedsNeural(sel) && !ModelInstalled(4)) {
                     MessageBoxW(DialogOwner(),
-                                L"The neural net model is not installed.\nIt belongs in models\\neuralnet next to facetrack.exe.",
+                                L"The neuralnet model is not installed.\nIt belongs in models\\neuralnet next to facetrack.exe.",
                                 L"FaceTrack", MB_ICONINFORMATION);
                     g.loading = true;
-                    SendMessageW(Ctl(id), CB_SETCURSEL, g.s.tracker, 0);
+                    SelectTracker();
                     g.loading = false;
                     break;
                 }
-                if (sel < 0 || sel > 2 || sel == g.s.tracker) break;
+                if (sel == g.s.tracker) break;
                 g.s.tracker = sel;
-                const auto allowed = FiltersFor(sel);
-                if (std::find(allowed.begin(), allowed.end(), g.s.filterMode) == allowed.end()) g.s.filterMode = allowed[0];
-                FillFilters();
-                ShowFilterCtls();
+                ShowModeCtls();
                 if (g.set) InvalidateRect(g.set, nullptr, FALSE);
                 SettingsChanged();
                 RestartEngine();
+            }
+            break;
+        case IdFilterMode:
+            if (code == CBN_SELCHANGE) {
+                g.s.filterMode = SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0) == 1 ? 1 : 0;
+                ShowModeCtls();
+                if (g.set) InvalidateRect(g.set, nullptr, FALSE);
+                SettingsChanged();
             }
             break;
         case IdPointModel:
@@ -1814,42 +1791,6 @@ void OnCommand(int id, int code) {
         case IdPointThresh:
             if (code == ui::kSliderChanged) {
                 g.s.pointThreshold = ui::SliderGet(Ctl(id));
-                SettingsChanged();
-            }
-            break;
-        case IdFilterMode:
-            if (code == CBN_SELCHANGE) {
-                const LRESULT sel = SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0);
-                if (sel >= 0) g.s.filterMode = static_cast<int>(SendMessageW(Ctl(id), CB_GETITEMDATA, sel, 0));
-                ShowFilterCtls();
-                InvalidateRect(g.set, nullptr, FALSE);
-                SettingsChanged();
-            }
-            break;
-        case IdSimple:
-        case IdAccRot:
-        case IdAccPos:
-        case IdAccDz:
-        case IdNeck:
-            g.s.neck = ui::ToggleGet(Ctl(IdNeck)) ? 100 : 0;
-            SettingsChanged();
-            break;
-        case IdLeanView:
-            g.s.leanFollowsView = ui::ToggleGet(Ctl(IdLeanView));
-            SettingsChanged();
-            break;
-        case IdSteadyBack:
-            g.s.steadyBack = ui::ToggleGet(Ctl(IdSteadyBack));
-            SettingsChanged();
-            break;
-        case IdPredict:
-            if (code == ui::kSliderChanged) {
-                const int v = ui::SliderGet(Ctl(id));
-                (id == IdSimple   ? g.s.simple
-                 : id == IdAccRot ? g.s.accRot
-                 : id == IdAccPos ? g.s.accPos
-                 : id == IdAccDz  ? g.s.accDz
-                                   : g.s.predict) = v;
                 SettingsChanged();
             }
             break;
@@ -1935,17 +1876,8 @@ void OnCommand(int id, int code) {
             break;
         case IdSmoothRot:
         case IdSmoothPos:
-        case IdSteady:
-        case IdReactRot:
-        case IdReactPos:
             if (code == ui::kSliderChanged) {
-                const int v = ui::SliderGet(Ctl(id));
-                (id == IdSmoothRot   ? g.s.smoothRot
-                 : id == IdSmoothPos ? g.s.smoothPos
-                 : id == IdReactRot  ? g.s.reactRot
-                 : id == IdReactPos  ? g.s.reactPos
-                                     : g.s.steady) = v;
-                if (id == IdReactRot) g.s.reactPos = v;
+                (id == IdSmoothRot ? g.s.smoothRot : g.s.smoothPos) = ui::SliderGet(Ctl(id));
                 SettingsChanged();
             }
             break;
@@ -2002,7 +1934,13 @@ void OnCommand(int id, int code) {
                     g.loading = false;
                     break;
                 }
-                g.s.device = static_cast<int>(SendMessageW(Ctl(IdDevice), CB_GETCURSEL, 0, 0));
+                if (id == IdDevice) {
+                    const int sel = static_cast<int>(SendMessageW(Ctl(IdDevice), CB_GETCURSEL, 0, 0));
+                    const auto list = Camera::ListDevices();
+                    if (sel < 0 || sel >= static_cast<int>(list.size())) break;
+                    g.s.device = sel;
+                    g.s.deviceName = list[sel];
+                }
                 g.s.model = model;
                 SettingsChanged();
                 RestartEngine();
@@ -2165,6 +2103,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!g.captureBox) {
                     g.joy.Rescan();
                     LoadKeys();
+                    FillDevices();  // Kamera an-/abgesteckt
                     if (g.set) InvalidateRect(g.set, nullptr, FALSE);
                 }
             }
@@ -2261,17 +2200,22 @@ int ConsoleMain(int argc, wchar_t** argv) {
             return 0;
         }
     }
-    // --test N  [--model M]  [--steady S]
+    // --test N  [--model M]  [--tracker T]
     const int secs = ArgInt(argc, argv, L"--test", 5);
     InitProfiles();
+    if (HasFlag(argc, argv, L"--all-paths")) {  // Prüfung: DirectShow und künstliche PS3 Eye
+        Camera::testDevices = true;
+        g.s.deviceName.clear();
+        g.s.device = ArgInt(argc, argv, L"--device", 0);
+    }
     g.s.model = ArgInt(argc, argv, L"--model", g.s.model);
-    g.s.steady = ArgInt(argc, argv, L"--steady", g.s.steady);
+    g.s.tracker = ArgInt(argc, argv, L"--tracker", g.s.tracker);
     if (!g.engine.Start(g.s, err)) {
         std::printf("Error: %s\n", err.c_str());
         return 1;
     }
-    std::printf("Measuring for %d seconds (profile %s, model %d, anti-shake %d):\n", secs, ToUtf8(g.profile).c_str(),
-                g.s.model, g.s.steady);
+    std::printf("Measuring for %d seconds (profile %s, model %d, tracker %d):\n", secs, ToUtf8(g.profile).c_str(),
+                g.s.model, g.s.tracker);
     for (int i = 0; i < secs; ++i) {
         // Unruhe: Schwankung des DCS-Blicks (Yaw / Pitch) innerhalb der Sekunde
         double sum[2] = {}, sq[2] = {};
@@ -2295,6 +2239,7 @@ int ConsoleMain(int argc, wchar_t** argv) {
             auto sd = [&](int a) { return std::sqrt((std::max)(0.0, sq[a] / n - (sum[a] / n) * (sum[a] / n))); };
             std::printf(" | DCS view spread yaw %.2f° pitch %.2f°", sd(0), sd(1));
         }
+        std::printf(" | light %d", st.lightLevel);
         std::printf("\n");
         std::fflush(stdout);
     }

@@ -12,6 +12,7 @@ constexpr double kPi = 3.14159265358979323846;
 struct Blob {
     double sx = 0, sy = 0, w = 0;
     int area = 0;
+    int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
 };
 
 // Drehvektor -> Matrix (zeilenweise)
@@ -116,6 +117,10 @@ PointResult PointTracker::Detect(const Frame& f, int threshold) {
                 b.sy += wt * y;
                 b.w += wt;
                 ++b.area;
+                b.x0 = (std::min)(b.x0, x);
+                b.x1 = (std::max)(b.x1, x);
+                b.y0 = (std::min)(b.y0, y);
+                b.y1 = (std::max)(b.y1, y);
                 const int nb[4][2] = {{x - 1, y}, {x + 1, y}, {x, y - 1}, {x, y + 1}};
                 for (const auto& n : nb) {
                     if (n[0] < 0 || n[1] < 0 || n[0] >= w || n[1] >= h) continue;
@@ -126,45 +131,28 @@ PointResult PointTracker::Detect(const Frame& f, int threshold) {
                     }
                 }
             }
-            if (b.area >= 2 && b.area <= maxArea) blobs.push_back(b);
+            // LEDs sind rund: lange Streifen und zerfranste Reflexe fallen weg
+            const double bw = b.x1 - b.x0 + 1, bh = b.y1 - b.y0 + 1;
+            const bool round = b.area < 9 || ((std::max)(bw, bh) <= 3.0 * (std::min)(bw, bh) && b.area >= 0.35 * bw * bh);
+            if (b.area >= 2 && b.area <= maxArea && round) blobs.push_back(b);
         }
     std::sort(blobs.begin(), blobs.end(), [](const Blob& a, const Blob& b) { return a.w > b.w; });
     res.n = static_cast<int>((std::min)(blobs.size(), static_cast<size_t>(8)));
     for (int i = 0; i < res.n; ++i) {
         res.x[i] = static_cast<float>(blobs[i].sx / blobs[i].w + 0.5);
         res.y[i] = static_cast<float>(blobs[i].sy / blobs[i].w + 0.5);
+        res.size[i] = static_cast<float>(2.0 * std::sqrt(blobs[i].area / kPi));
     }
-    res.found = res.n == 3;
+    res.found = res.n >= 3;
     res.ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return res;
 }
 
-bool PointPose::Solve(const PointResult& p, int model, HeadPose& out) {
-    if (!p.found) return false;
-    // Zuordnung: Clip von oben nach unten (oben, Mitte = Bezug, unten), Cap: oberster = Bezug, dann links/rechts
-    int idx[3] = {0, 1, 2};
-    std::sort(idx, idx + 3, [&](int a, int b) { return p.y[a] < p.y[b]; });
-    double uv[6];
-    int ord[3];
-    if (model == kCap) {
-        ord[0] = idx[0];
-        const bool lr = p.x[idx[1]] < p.x[idx[2]];
-        ord[1] = lr ? idx[1] : idx[2];
-        ord[2] = lr ? idx[2] : idx[1];
-    } else {
-        ord[0] = idx[1];
-        ord[1] = idx[0];
-        ord[2] = idx[2];
-    }
-    for (int i = 0; i < 3; ++i) {
-        uv[2 * i] = p.x[ord[i]];
-        uv[2 * i + 1] = p.y[ord[i]];
-    }
+bool PointPose::FitPose(const double uv[6], int model, bool track, Fit& f) const {
     double M[3][3];
     ModelPoints(model, M);
-
     double r[3], t[3];
-    if (have_) {
+    if (track) {
         std::copy(r_, r_ + 3, r);
         std::copy(t_, t_ + 3, t);
     } else {
@@ -225,21 +213,86 @@ bool PointPose::Solve(const PointResult& p, int model, HeadPose& out) {
     // gleiche Zerlegung wie bei den Gesichtspunkten: R = Ry(yaw) * Rx(pitch) * Rz(roll)
     const double sp = std::clamp(-R[5], -1.0, 1.0);
     const double pitch = std::asin(sp), yaw = std::atan2(R[2], R[8]), roll = std::atan2(R[3], R[4]);
-    if (t[2] < 10 || t[2] > 400 || std::fabs(yaw) > kPi * 0.6) {  // unplausibel: neu anfangen
-        have_ = false;
-        return false;
-    }
-    std::copy(r, r + 3, r_);
-    std::copy(t, t + 3, t_);
+    if (t[2] < 10 || t[2] > 400 || std::fabs(yaw) > kPi * 0.6) return false;  // unplausibel
+    std::copy(r, r + 3, f.r);
+    std::copy(t, t + 3, f.t);
+    f.yaw = yaw * 180 / kPi;
+    f.pitch = pitch * 180 / kPi;
+    f.roll = roll * 180 / kPi;
+    f.err = err;
+    return true;
+}
+
+bool PointPose::Solve(const PointResult& p, int model, HeadPose& out, int used[3]) {
+    if (!p.found) return false;
+    Fit best{};
+    int pick[3] = {-1, -1, -1};
+    double bestScore = 1e300;
+
+    double last[6];
+    double M[3][3];
+    ModelPoints(model, M);
+    if (have_) Project(r_, t_, M, fx_, cx_, cy_, last);
+
+    for (int a = 0; a < p.n; ++a)
+        for (int b = 0; b < p.n; ++b)
+            for (int c = 0; c < p.n; ++c) {
+                if (a == b || b == c || a == c) continue;
+                const int id[3] = {a, b, c};
+                double uv[6];
+                for (int i = 0; i < 3; ++i) {
+                    uv[2 * i] = p.x[id[i]];
+                    uv[2 * i + 1] = p.y[id[i]];
+                }
+                // LEDs sind etwa gleich groß
+                const double big = (std::max)({p.size[a], p.size[b], p.size[c]});
+                const double small = (std::max)(1.0f, (std::min)({p.size[a], p.size[b], p.size[c]}));
+                if (big > 3.5 * small + 2) continue;
+                double score;
+                if (have_) {
+                    // im Betrieb: am nächsten an der letzten Stelle; die LEDs behalten so ihre Zuordnung
+                    double far = 0;
+                    score = 0;
+                    for (int i = 0; i < 3; ++i) {
+                        const double d = std::hypot(uv[2 * i] - last[2 * i], uv[2 * i + 1] - last[2 * i + 1]);
+                        score += d;
+                        far = (std::max)(far, d);
+                    }
+                    if (far > fx_ * 0.12 || score >= bestScore) continue;
+                    Fit f;
+                    if (!FitPose(uv, model, true, f) || f.err > 12) continue;
+                    best = f;
+                } else {
+                    // am Anfang: Reihenfolge wie bei aufrechtem Kopf, dann die Haltung, die am ehesten
+                    // nach "schaut zur Kamera" aussieht
+                    if (model == kCap ? !(uv[1] < uv[3] && uv[1] < uv[5] && uv[2] < uv[4])
+                                      : !(uv[3] < uv[1] && uv[1] < uv[5]))
+                        continue;
+                    Fit f;
+                    if (!FitPose(uv, model, false, f) || f.err > 12 || f.t[2] < 25 || f.t[2] > 200) continue;
+                    const double turn = std::hypot(std::hypot(f.yaw, f.pitch), f.roll);
+                    if (turn > 60) continue;
+                    score = turn / 30.0 + (big / small - 1.0);
+                    if (score >= bestScore) continue;
+                    best = f;
+                }
+                bestScore = score;
+                std::copy(id, id + 3, pick);
+            }
+    if (pick[0] < 0) return false;  // letzte Haltung bleibt; nach kurzem Aussetzer setzt Reset() neu auf
+
+    std::copy(best.r, best.r + 3, r_);
+    std::copy(best.t, best.t + 3, t_);
     have_ = true;
+    if (used) std::copy(pick, pick + 3, used);
     out = HeadPose{};
     out.valid = true;
-    out.yaw = static_cast<float>(yaw * 180 / kPi);
-    out.pitch = static_cast<float>(pitch * 180 / kPi);
-    out.roll = static_cast<float>(roll * 180 / kPi);
-    out.x = static_cast<float>(t[0]);
-    out.y = static_cast<float>(t[1]);
-    out.z = static_cast<float>(t[2]);
-    out.rmsPx = static_cast<float>(std::sqrt(err / 3));
+    out.yaw = static_cast<float>(best.yaw);
+    out.pitch = static_cast<float>(best.pitch);
+    out.roll = static_cast<float>(best.roll);
+    out.x = static_cast<float>(best.t[0]);
+    out.y = static_cast<float>(best.t[1]);
+    out.z = static_cast<float>(best.t[2]);
+    out.rmsPx = static_cast<float>(std::sqrt(best.err / 3));
     return true;
 }

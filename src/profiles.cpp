@@ -341,9 +341,7 @@ bool ImportOpenTrack(const std::wstring& path, const Settings& base, const std::
         if (ReadSlider(ini, "accela-sliders", "rotation-sensitivity", t)) out.smoothRot = static_cast<int>(std::lround(30 + 50 * t));
         if (ReadSlider(ini, "accela-sliders", "translation-sensitivity", t)) out.smoothPos = static_cast<int>(std::lround(30 + 50 * t));
         // accela-Totzone -> Ruhe beim Stillhalten
-        if (ReadSlider(ini, "accela-sliders", "rotation-deadzone", t)) out.steady = static_cast<int>(std::lround(30 + 60 * t));
-        n += L"  Filter accela \u2192 smoothing " + std::to_wstring(out.smoothRot) + L" / " + std::to_wstring(out.smoothPos) +
-             L", anti-shake " + std::to_wstring(out.steady) + L"\n";
+        n += L"  Filter accela \u2192 smoothing " + std::to_wstring(out.smoothRot) + L" / " + std::to_wstring(out.smoothPos) + L"\n";
     } else if (filter) {
         n += L"  Filter " + Widen(*filter) + L": not converted, kept current smoothing\n";
     }

@@ -1,6 +1,6 @@
 ﻿# FaceTrack
 
-Lightweight webcam head tracker for **DCS World**. No TrackIR hardware, no OpenTrack:
+Lightweight webcam head tracker for **DCS World**. No TrackIR hardware needed:
 FaceTrack tracks your face with any webcam and DCS sees it as a TrackIR device.
 
 ## Features
@@ -10,8 +10,10 @@ FaceTrack tracks your face with any webcam and DCS sees it as a TrackIR device.
 - Learns the shape of your face, ignores the chin while you talk, smooths more when the model is unsure
 - Built-in TrackIR interface (own `NPClient.dll` / `NPClient64.dll`) and FreeTrack interface (`FreeTrackClient.dll` / `FreeTrackClient64.dll`), 32 and 64 bit, registered on start – works with DCS and other TrackIR / FreeTrack games; keys for ~60 encrypted TrackIR games from opentrack's game list
 - Shows which game is connected, and loads that game's profile automatically
-- Three filters: FaceTrack (One-Euro + anti-shake), Simple (one slider) and Accela (like opentrack); optional prediction; neck pivot (translation compensation)
-- Camera image settings (exposure, gain, brightness, contrast, anti-flicker …) with live picture
+- Four trackers: Face, Neuralnet, Face + Neuralnet together, and IR (three infrared points on a clip or cap)
+- Finds cameras through Media Foundation, DirectShow (older and virtual cameras) and the PlayStation Eye (PS3) directly over USB
+- Two filters: Easy (rotation and movement) and Custom (all sliders)
+- Fixed exposure, with a hint when the image is too dark or too bright; image settings (exposure, gain, brightness, contrast, anti-flicker …) with live picture
 - 250 Hz smooth output, landmark pre-filter, adaptive smoothing with reaction control and anti-shake when still
 - Response curves per axis (yaw, pitch, roll, X, Y, Z), separately for the - and + side or symmetric, invert, limits
 - Hotkeys for keyboard, mouse buttons and joystick / HOTAS – also while DCS is in the foreground
@@ -26,13 +28,19 @@ FaceTrack tracks your face with any webcam and DCS sees it as a TrackIR device.
 Download `FaceTrack_Setup.exe` from the [latest release](../../releases/latest) and run it.
 Start FaceTrack, then start DCS – that is all.
 
-## Optional: neuralnet model (model 4)
+## PlayStation Eye (PS3)
+
+Windows has no driver for this camera. Install the WinUSB driver once with [Zadig](https://zadig.akeo.ie):
+*Options > List All Devices*, choose the camera (Interface 0), *WinUSB*, *Install*. It then appears in the camera list.
+For IR tracking the camera also needs its IR filter removed. Not yet tested with a real camera.
+
+## Optional: neuralnet model
 
 FaceTrack can also run the head-pose networks of opentrack's neuralnet tracker
 (https://github.com/opentrack/opentrack/tree/master/tracker-neuralnet). The model files are **not** part of
 this repository or the installer. To use them, copy `head-localizer.onnx` and one `head-pose-*.onnx`
 (e.g. `head-pose-0.5-big.onnx`) from an opentrack installation or that repository into
-`models\neuralnet` next to `facetrack.exe`, then pick model 4 under *Camera & model*. Check the terms of
+`models\neuralnet` next to `facetrack.exe`, then pick a Neuralnet tracker in the main window. Check the terms of
 those model files yourself before redistributing them.
 
 ## Build from source
@@ -51,4 +59,4 @@ Requirements: Windows 10/11, Visual Studio 2022 (C++), CMake 3.20+.
 
 ## License
 
-MIT – see [LICENSE](LICENSE). Third-party parts: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+MIT – see [LICENSE](LICENSE). The PlayStation Eye helper in [ps3eye](ps3eye) is a separate program under GPLv2 or later. Third-party parts: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

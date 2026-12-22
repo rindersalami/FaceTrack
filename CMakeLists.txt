@@ -12,7 +12,7 @@ endif()
 # Etappe 1: Kamera-Test (Bild anzeigen, fps + CPU messen)
 add_executable(camtest
   src/main.cpp
-  src/camera.cpp
+  src/camera.cpp src/dshow_camera.cpp src/ps3eye_camera.cpp
 )
 target_link_libraries(camtest PRIVATE ws2_32 mfplat mf mfreadwrite mfuuid ole32 gdi32 user32)
 
@@ -26,7 +26,7 @@ add_executable(facetrack WIN32
   src/ui.cpp
   src/profiles.cpp
   src/joystick.cpp
-  src/camera.cpp
+  src/camera.cpp src/dshow_camera.cpp src/ps3eye_camera.cpp
   src/face_tracker.cpp
   src/neural_tracker.cpp src/point_tracker.cpp
   src/pose.cpp
@@ -64,6 +64,13 @@ add_dependencies(facetrack dll32 freetrackclient npclient)
 add_executable(npclient_test src/npclient/npclient_test.cpp)
 target_link_libraries(npclient_test PRIVATE advapi32)
 
+# PlayStation Eye: eigenes Programm unter GPLv2 (siehe ps3eye/README.md)
+add_executable(ps3eye ps3eye/main.cpp)
+set_target_properties(ps3eye PROPERTIES OUTPUT_NAME FaceTrackPS3Eye)
+set_property(TARGET ps3eye PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_dependencies(facetrack ps3eye)
+add_dependencies(camtest ps3eye)
+
 # Installer: alle Dateien als Ressourcen in FaceTrack_Setup.exe
 set(SETUP_FILES
   "app|facetrack.exe|$<TARGET_FILE:facetrack>"
@@ -71,6 +78,8 @@ set(SETUP_FILES
   "app|NPClient.dll|${DLL32_DIR}/Release/NPClient.dll"
   "app|FreeTrackClient64.dll|$<TARGET_FILE:freetrackclient>"
   "app|FreeTrackClient.dll|${DLL32_DIR}/Release/FreeTrackClient.dll"
+  "app|FaceTrackPS3Eye.exe|$<TARGET_FILE:ps3eye>"
+  "app|FaceTrackPS3Eye_license.txt|${CMAKE_CURRENT_SOURCE_DIR}/ps3eye/COPYING.txt"
   "app|onnxruntime.dll|${ORT_DIR}/lib/onnxruntime.dll"
 )
 file(GLOB SETUP_MODELS ${CMAKE_CURRENT_SOURCE_DIR}/models/*.onnx)
@@ -99,7 +108,7 @@ set_target_properties(setup PROPERTIES OUTPUT_NAME FaceTrack_Setup)
 # Statische Laufzeit: Setup läuft auch ohne installierte Visual-C++-Laufzeit
 set_property(TARGET setup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 target_link_libraries(setup PRIVATE gdi32 user32 advapi32 shell32 ole32 uuid comctl32 dwmapi uxtheme gdiplus)
-add_dependencies(setup facetrack npclient freetrackclient dll32)
+add_dependencies(setup facetrack npclient freetrackclient dll32 ps3eye)
 # Setup neu packen, wenn sich App, DLL oder Profil ändern
 add_custom_command(TARGET facetrack POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/setup_payload_$<CONFIG>.rc)
@@ -114,12 +123,12 @@ add_custom_command(TARGET facetrack POST_BUILD
 )
 
 # Test für den Neuralnet-Tracker (nur Entwicklung)
-add_executable(nntest tools/nntest.cpp src/camera.cpp src/neural_tracker.cpp src/point_tracker.cpp src/pose.cpp)
+add_executable(nntest tools/nntest.cpp src/camera.cpp src/dshow_camera.cpp src/ps3eye_camera.cpp src/neural_tracker.cpp src/point_tracker.cpp src/pose.cpp)
 target_include_directories(nntest PRIVATE ${ORT_DIR}/include)
 target_link_libraries(nntest PRIVATE ${ORT_DIR}/lib/onnxruntime.lib mfplat mf mfreadwrite mfuuid ole32 user32)
 
-# Filter-Test (Accela, Vorhersage)
-add_executable(filtertest tools/filtertest.cpp)
+# Filter-Test (Regler, Face + Neural net)
+add_executable(filtertest tools/filtertest.cpp src/settings.cpp)
 target_include_directories(filtertest PRIVATE src)
 
 # IR-Punkt-Tracker-Test (künstliche Bilder)

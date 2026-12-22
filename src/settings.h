@@ -49,28 +49,30 @@ struct Hotkey {
 struct Settings {
     // Kamera / Erkennung
     int device = 0;
+    std::wstring deviceName;  // die Nummer allein kann sich beim Anstecken ändern
     int model = 1;    // Gesichtspunkte-Modell 0..3
-    int tracker = 0;  // 0 = Face, 1 = Neural net, 2 = IR points
+    int tracker = 0;  // 0 = Face, 1 = Neural net, 2 = IR points, 3 = Face + Neural net
     int pointModel = 0;      // 0 = Clip, 1 = Cap
     int pointThreshold = 60; // 0..100
     float fov = 65;
     int camWidth = 640, camHeight = 480;  // gewünschter Kameramodus
     int camFps = 30;
 
-    // Glättung 0..100 (One-Euro-Filter) und Ruhe beim Stillhalten 0..100 (dynamische Totzone)
+    // Filter: 0 = Easy (zwei Regler 0..100: links direkt, rechts ruhig), 1 = Custom (alle Regler)
+    int filterMode = 0;
     int smoothRot = 50;
     int smoothPos = 50;
-    int reactRot = 50;  // wie schnell große Bewegungen durchkommen (Filter-Beta)
-    int reactPos = 50;
-    int steady = 50;
-    // Filterart: 0 = FaceTrack (die 5 Regler), 1 = Einfach (ein Regler), 2 = Accela (wie opentrack)
-    int filterMode = 0;
-    int simple = 50;
-    int accRot = 40, accPos = 40, accDz = 10;
-    int predict = 0;  // Vorhersage 0..100 (bis 50 ms)
-    int neck = 100;
-    bool leanFollowsView = false;  // Lehnen in Blickrichtung des Spiels (Kurven verstärken die Drehung)
-    bool steadyBack = true;        // beim Blick weit nach hinten Position ausblenden   // Drehpunkt im Nacken 0..100 %: Drehen verschiebt die Position nicht mehr
+    // Custom. Mit den Vorgaben verhält es sich wie Easy auf 50.
+    struct Custom {
+        int smoothRot = 50, reactRot = 50;
+        int smoothPos = 50, reactPos = 50;
+        int steady = 50;      // Ruhe beim Stillhalten
+        int zoomCalm = 50;    // ruhigere Drehung beim Vorlehnen
+        int centerCalm = 50;  // ruhigere Drehung beim Blick geradeaus
+        int predict = 0;      // Vorhersage, 100 = 50 ms
+    } custom;
+    // Die Werte, mit denen der Filter wirklich läuft
+    Custom ActiveFilter() const;
 
     // Anzeige
     bool hideCamera = false;
@@ -79,11 +81,10 @@ struct Settings {
     bool trayHintShown = false; // Hinweis "läuft im Hintergrund weiter" schon gezeigt
 
     // Bildeinstellungen der Kamera (Reihenfolge wie CamProp in camera.h).
-    // camSet = false: Kamera-Vorgabe nicht anfassen.
+    // Immer feste Werte, nie Automatik. camSet = false: Startwert (Belichtung passend zur Bildrate).
     static constexpr int kCamProps = 8;
     bool camSet[kCamProps] = {};
     int camValue[kCamProps] = {};
-    bool camAuto[kCamProps] = {};
 
     // Zusätzlich an opentrack senden (Eingang "UDP over network"), DCS bleibt direkt
     bool udpOut = false;
@@ -104,5 +105,5 @@ struct Settings {
 
 // Regler -> Filterparameter
 double SmoothToMinCutoff(int smooth, bool rotation);
-double FilterBeta(int react, bool rotation);     // wie schnell große Bewegungen durchkommen
+double FilterBeta(int react, bool rotation);         // wie schnell große Bewegungen durchkommen
 double SteadyToDeadzone(int steady, bool rotation);  // Grad bzw. cm

@@ -90,10 +90,11 @@ void Settings::ResetAxis(int a) {
 bool Settings::Load(const std::wstring& f) {
     if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     device = GetInt(L"Kamera", L"Geraet", device, f);
+    deviceName = GetStr(L"Kamera", L"GeraetName", f);
     model = GetInt(L"Kamera", L"Modell", model, f);
     tracker = GetInt(L"Kamera", L"Tracker", model == 4 ? 1 : tracker, f);
     if (model < 0 || model > 3) model = 1;  // früher war 4 das Neuralnet
-    if (tracker < 0 || tracker > 2) tracker = 0;
+    if (tracker < 0 || tracker > 3) tracker = 0;
     pointModel = GetInt(L"Kamera", L"PunktModell", pointModel, f) == 1 ? 1 : 0;
     pointThreshold = GetInt(L"Kamera", L"PunktSchwelle", pointThreshold, f);
     fov = GetFloat(L"Kamera", L"Bildwinkel", fov, f);
@@ -102,19 +103,16 @@ bool Settings::Load(const std::wstring& f) {
     camFps = GetInt(L"Kamera", L"Bildrate", camFps, f);
     smoothRot = GetInt(L"Glaettung", L"DrehungGlaettung", smoothRot, f);
     smoothPos = GetInt(L"Glaettung", L"PositionGlaettung", smoothPos, f);
-    steady = GetInt(L"Glaettung", L"Ruhe", steady, f);
-    reactRot = GetInt(L"Glaettung", L"DrehungDirekt", reactRot, f);
-    reactPos = GetInt(L"Glaettung", L"PositionDirekt", reactPos, f);
-    filterMode = GetInt(L"Glaettung", L"FilterArt", filterMode, f);
-    if (filterMode < 0 || filterMode > 2) filterMode = 0;
-    simple = GetInt(L"Glaettung", L"Einfach", simple, f);
-    accRot = GetInt(L"Glaettung", L"AccelaDrehung", accRot, f);
-    accPos = GetInt(L"Glaettung", L"AccelaPosition", accPos, f);
-    accDz = GetInt(L"Glaettung", L"AccelaTotzone", accDz, f);
-    predict = GetInt(L"Glaettung", L"Vorhersage", predict, f);
-    neck = GetInt(L"Glaettung", L"Nacken", neck, f);
-    leanFollowsView = GetInt(L"Glaettung", L"LehnenFolgtBlick", leanFollowsView, f) != 0;
-    steadyBack = GetInt(L"Glaettung", L"RuhigHinten", steadyBack, f) != 0;
+    filterMode = GetInt(L"Glaettung", L"FilterWahl", filterMode, f) == 1 ? 1 : 0;
+    // Custom beginnt beim ersten Mal mit den Werten von Easy
+    custom.smoothRot = GetInt(L"Glaettung", L"EigenDrehung", smoothRot, f);
+    custom.reactRot = GetInt(L"Glaettung", L"EigenDrehungReaktion", custom.reactRot, f);
+    custom.smoothPos = GetInt(L"Glaettung", L"EigenPosition", smoothPos, f);
+    custom.reactPos = GetInt(L"Glaettung", L"EigenPositionReaktion", custom.reactPos, f);
+    custom.steady = GetInt(L"Glaettung", L"EigenRuhe", smoothRot, f);
+    custom.zoomCalm = GetInt(L"Glaettung", L"EigenRuheZoom", custom.zoomCalm, f);
+    custom.centerCalm = GetInt(L"Glaettung", L"EigenRuheMitte", custom.centerCalm, f);
+    custom.predict = GetInt(L"Glaettung", L"EigenVorhersage", custom.predict, f);
     hideCamera = GetInt(L"Anzeige", L"KameraAusblenden", hideCamera, f) != 0;
     compact = GetInt(L"Anzeige", L"Kompakt", compact, f) != 0;
     trayHintShown = GetInt(L"Anzeige", L"TrayHinweis", trayHintShown, f) != 0;
@@ -123,9 +121,9 @@ bool Settings::Load(const std::wstring& f) {
     for (int p = 0; p < kCamProps; ++p) {
         const std::wstring k = std::wstring(kCamKeys[p]);
         const int v = GetInt(L"Bild", k.c_str(), kUnset, f);
-        camSet[p] = v != kUnset;
+        // frühere Automatik-Werte zählen nicht: die hat die Kamera gewählt, nicht der Nutzer
+        camSet[p] = v != kUnset && GetInt(L"Bild", (k + L"Auto").c_str(), 0, f) == 0;
         camValue[p] = camSet[p] ? v : 0;
-        camAuto[p] = GetInt(L"Bild", (k + L"Auto").c_str(), 0, f) != 0;
     }
     udpPort = GetInt(L"Ausgabe", L"Port", udpPort, f);
     if (udpPort < 1 || udpPort > 65535) udpPort = 4242;
@@ -169,6 +167,7 @@ bool Settings::Load(const std::wstring& f) {
 
 bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Kamera", L"Geraet", device, f);
+    WritePrivateProfileStringW(L"Kamera", L"GeraetName", deviceName.c_str(), f.c_str());
     PutInt(L"Kamera", L"Modell", model, f);
     PutInt(L"Kamera", L"Tracker", tracker, f);
     PutInt(L"Kamera", L"PunktModell", pointModel, f);
@@ -179,18 +178,15 @@ bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Kamera", L"Bildrate", camFps, f);
     PutInt(L"Glaettung", L"DrehungGlaettung", smoothRot, f);
     PutInt(L"Glaettung", L"PositionGlaettung", smoothPos, f);
-    PutInt(L"Glaettung", L"Ruhe", steady, f);
-    PutInt(L"Glaettung", L"DrehungDirekt", reactRot, f);
-    PutInt(L"Glaettung", L"PositionDirekt", reactPos, f);
-    PutInt(L"Glaettung", L"FilterArt", filterMode, f);
-    PutInt(L"Glaettung", L"Einfach", simple, f);
-    PutInt(L"Glaettung", L"AccelaDrehung", accRot, f);
-    PutInt(L"Glaettung", L"AccelaPosition", accPos, f);
-    PutInt(L"Glaettung", L"AccelaTotzone", accDz, f);
-    PutInt(L"Glaettung", L"Vorhersage", predict, f);
-    PutInt(L"Glaettung", L"Nacken", neck, f);
-    PutInt(L"Glaettung", L"LehnenFolgtBlick", leanFollowsView ? 1 : 0, f);
-    PutInt(L"Glaettung", L"RuhigHinten", steadyBack ? 1 : 0, f);
+    PutInt(L"Glaettung", L"FilterWahl", filterMode, f);
+    PutInt(L"Glaettung", L"EigenDrehung", custom.smoothRot, f);
+    PutInt(L"Glaettung", L"EigenDrehungReaktion", custom.reactRot, f);
+    PutInt(L"Glaettung", L"EigenPosition", custom.smoothPos, f);
+    PutInt(L"Glaettung", L"EigenPositionReaktion", custom.reactPos, f);
+    PutInt(L"Glaettung", L"EigenRuhe", custom.steady, f);
+    PutInt(L"Glaettung", L"EigenRuheZoom", custom.zoomCalm, f);
+    PutInt(L"Glaettung", L"EigenRuheMitte", custom.centerCalm, f);
+    PutInt(L"Glaettung", L"EigenVorhersage", custom.predict, f);
     PutInt(L"Anzeige", L"KameraAusblenden", hideCamera ? 1 : 0, f);
     PutInt(L"Anzeige", L"Kompakt", compact ? 1 : 0, f);
     PutInt(L"Anzeige", L"TrayHinweis", trayHintShown ? 1 : 0, f);
@@ -201,7 +197,6 @@ bool Settings::Save(const std::wstring& f) const {
         if (!camSet[p]) continue;
         const std::wstring k = std::wstring(kCamKeys[p]);
         PutInt(L"Bild", k.c_str(), camValue[p], f);
-        PutInt(L"Bild", (k + L"Auto").c_str(), camAuto[p] ? 1 : 0, f);
     }
     PutInt(L"Ausgabe", L"Port", udpPort, f);
     PutHotkey(L"Zentrieren", keyCenter, f);
@@ -241,11 +236,21 @@ double SmoothToMinCutoff(int smooth, bool rotation) {
     return hi * std::pow(lo / hi, t);
 }
 
-// Fest: schnelle Bewegungen kommen sofort durch (wie früher "Reaktion" ~60)
-// Reaktion 0..100: 50 = Standard, rechts kommen schnelle Bewegungen direkter durch (x4), links ruhiger (x1/4)
+// Reaktion 0..100: 50 = Standard, rechts kommen schnelle Bewegungen direkter durch (x4), links ruhiger (x1/4).
+// Bei Easy fest auf 50: mit mehr Reaktion lässt starkes Zittern (wenig Licht) den Blick gerade bei
+// "ganz ruhig" wieder wackeln (siehe filtertest). So wird der Regler nach rechts immer ruhiger.
 double FilterBeta(int react, bool rotation) {
     const double r = (react < 0 ? 0 : (react > 100 ? 100 : react)) / 100.0;
     return (rotation ? 0.055 : 0.083) * std::pow(2.0, (r - 0.5) * 4.0);
+}
+
+Settings::Custom Settings::ActiveFilter() const {
+    if (filterMode == 1) return custom;
+    Custom c;
+    c.smoothRot = smoothRot;
+    c.smoothPos = smoothPos;
+    c.steady = smoothRot;
+    return c;
 }
 
 // Ruhe 0..100 -> Größe der weichen Totzone beim Stillhalten

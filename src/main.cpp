@@ -229,6 +229,8 @@ int main(int argc, char** argv) {
     const int wantFps = ArgInt(argc, argv, "--fps", 60);
     const int testSec = ArgInt(argc, argv, "--test", 0);
 
+    // --all-paths: Kameras über DirectShow öffnen, dazu die künstliche PS3 Eye
+    for (int i = 1; i < argc; ++i) Camera::testDevices |= std::strcmp(argv[i], "--all-paths") == 0;
     const auto devices = Camera::ListDevices();
     std::printf("Kameras:\n");
     for (size_t i = 0; i < devices.size(); ++i) {

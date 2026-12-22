@@ -4,6 +4,8 @@
 // One-Euro-Filter (Casiez et al. 2012): bei ruhigem Kopf stark glätten (kein Zittern),
 // bei schneller Bewegung kaum glätten (keine Verzögerung).
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "pose.h"
@@ -19,7 +21,8 @@ public:
     }
     void Reset() { init_ = false; }
 
-    double Filter(double x, double dt) {
+    // calm > 1: im Stillstand stärker glätten (nur die Grund-Glättung, schnelle Bewegung bleibt direkt)
+    double Filter(double x, double dt, double calm = 1.0) {
         if (!init_ || dt <= 0) {
             init_ = true;
             x_ = x;
@@ -28,7 +31,7 @@ public:
         }
         const double dxRaw = (x - x_) / dt;
         dx_ += Alpha(dCutoff_, dt) * (dxRaw - dx_);
-        const double cutoff = minCutoff_ + beta_ * std::fabs(dx_);
+        const double cutoff = minCutoff_ / (calm < 1.0 ? 1.0 : calm) + beta_ * std::fabs(dx_);
         x_ += Alpha(cutoff, dt) * (x - x_);
         return x_;
     }
@@ -76,86 +79,126 @@ private:
     double y_ = 0;
 };
 
-// Accela-Filter wie in opentrack (2.3): die Geschwindigkeit, mit der der Ausgang dem Eingang folgt,
-// hängt nichtlinear vom Abstand ab (in Vielfachen der "Glättung"). Kleine Abstände = sehr langsam
-// (ruhig), große = sehr schnell (direkt). Drehung und Position jeweils als 3er-Vektor.
-class Accela {
+// Drehung als Ganzes glätten (Quaternion statt drei einzelner Winkel): Yaw, Pitch und Roll
+// bewegen sich gemeinsam, ohne dass eine Achse der anderen hinterherläuft.
+class QuatOneEuro {
 public:
     void Reset() { init_ = false; }
-    // x[3] rein, y[3] raus; thres: Glättung (Grad bzw. cm), dz: Totzone, rot: Tabelle für Drehung
-    void Filter(const double x[3], double y[3], double thres, double dz, bool rot, double dt) {
+    // in/out: yaw, pitch, roll in Grad (R = Ry * Rx * Rz); speed: geglättete Drehgeschwindigkeit in °/s
+    void Filter(const double in[3], double out[3], double minCutoff, double beta, double calm, double dt,
+                double& speed) {
+        double q[4];
+        FromEuler(in, q);
         if (!init_ || dt <= 0) {
-            for (int i = 0; i < 3; ++i) y_[i] = x[i];
+            for (int i = 0; i < 4; ++i) q_[i] = last_[i] = q[i];
+            for (double& w : w_) w = 0;
             init_ = true;
-        } else {
-            double d[3], n = 0;
-            for (int i = 0; i < 3; ++i) {
-                d[i] = x[i] - y_[i];
-                n += d[i] * d[i];
-            }
-            n = std::sqrt(n);
-            const double eff = n - dz;  // Totzone
-            if (eff > 0 && n > 1e-9) {
-                const double speed = Gain(eff / thres, rot) * thres;  // Einheiten pro Sekunde
-                const double step = (std::min)(speed * dt, eff);
-                for (int i = 0; i < 3; ++i) y_[i] += d[i] / n * step;
-            }
+            for (int i = 0; i < 3; ++i) out[i] = in[i];
+            speed = 0;
+            return;
         }
-        for (int i = 0; i < 3; ++i) y[i] = y_[i];
+        // Drehgeschwindigkeit als Vektor glätten (Zittern hebt sich auf, wie beim Einzel-Filter)
+        double v[3];
+        Delta(last_, q, v);
+        for (int i = 0; i < 4; ++i) last_[i] = q[i];
+        const double a1 = Alpha(1.0, dt);
+        for (int i = 0; i < 3; ++i) w_[i] += a1 * (v[i] / dt - w_[i]);
+        speed = std::sqrt(w_[0] * w_[0] + w_[1] * w_[1] + w_[2] * w_[2]);
+        const double cutoff = minCutoff / (calm < 1.0 ? 1.0 : calm) + beta * speed;
+        Slerp(q_, q, Alpha(cutoff, dt));
+        ToEuler(q_, out);
     }
 
 private:
-    static double Gain(double v, bool rot) {
-        // (Vielfaches der Glättung, Faktor pro Sekunde) aus opentrack accela
-        static const double r[][2] = {{0, 0}, {0.5, 0.4}, {1, 1.5}, {1.5, 8}, {2.5, 35}, {5, 100}, {8, 200}, {9, 300}};
-        static const double p[][2] = {{0, 0},      {0.33, 0.375}, {0.66, 0.75}, {1.33, 2.25}, {1.66, 4.5}, {2, 7.5},
-                                      {3, 24},     {5, 60},       {7, 110},     {8, 150},     {9, 200}};
-        const double(*t)[2] = rot ? r : p;
-        const int n = rot ? 8 : 11;
-        if (v >= t[n - 1][0]) return t[n - 1][1] * v / t[n - 1][0];
-        for (int i = 1; i < n; ++i)
-            if (v < t[i][0]) {
-                const double f = (v - t[i - 1][0]) / (t[i][0] - t[i - 1][0]);
-                return t[i - 1][1] + f * (t[i][1] - t[i - 1][1]);
-            }
-        return t[n - 1][1];
+    static constexpr double kPi = 3.14159265358979323846;
+    static double Alpha(double cutoff, double dt) {
+        const double tau = 1.0 / (2.0 * kPi * cutoff);
+        return 1.0 / (1.0 + tau / dt);
+    }
+    static void Mul(const double a[4], const double b[4], double r[4]) {  // w, x, y, z
+        r[0] = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3];
+        r[1] = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2];
+        r[2] = a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1];
+        r[3] = a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0];
+    }
+    static void FromEuler(const double e[3], double q[4]) {
+        const double d = kPi / 360.0;  // halber Winkel
+        const double qy[4] = {std::cos(e[0] * d), 0, std::sin(e[0] * d), 0};
+        const double qx[4] = {std::cos(e[1] * d), std::sin(e[1] * d), 0, 0};
+        const double qz[4] = {std::cos(e[2] * d), 0, 0, std::sin(e[2] * d)};
+        double t[4];
+        Mul(qy, qx, t);
+        Mul(t, qz, q);
+    }
+    static void ToEuler(const double q[4], double e[3]) {
+        const double w = q[0], x = q[1], y = q[2], z = q[3];
+        const double R2 = 2 * (x * z + w * y), R5 = 2 * (y * z - w * x), R8 = 1 - 2 * (x * x + y * y);
+        const double R3 = 2 * (x * y + w * z), R4 = 1 - 2 * (x * x + z * z);
+        const double sp = -R5 < -1 ? -1 : (-R5 > 1 ? 1 : -R5);
+        e[0] = std::atan2(R2, R8) * 180 / kPi;
+        e[1] = std::asin(sp) * 180 / kPi;
+        e[2] = std::atan2(R3, R4) * 180 / kPi;
+    }
+    // Drehung von a nach b als Drehvektor (Grad)
+    static void Delta(const double a[4], const double b[4], double v[3]) {
+        const double ai[4] = {a[0], -a[1], -a[2], -a[3]};
+        double d[4];
+        Mul(b, ai, d);
+        if (d[0] < 0)
+            for (double& c : d) c = -c;
+        const double s = std::sqrt(d[1] * d[1] + d[2] * d[2] + d[3] * d[3]);
+        const double ang = 2 * std::atan2(s, d[0]) * 180 / kPi;
+        for (int i = 0; i < 3; ++i) v[i] = s > 1e-12 ? d[i + 1] / s * ang : 0;
+    }
+    static void Slerp(double a[4], const double b[4], double t) {
+        double bb[4] = {b[0], b[1], b[2], b[3]};
+        double dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        if (dot < 0) {
+            dot = -dot;
+            for (double& c : bb) c = -c;
+        }
+        double k0, k1;
+        if (dot > 0.9995) {
+            k0 = 1 - t;
+            k1 = t;
+        } else {
+            const double th = std::acos(dot), s = std::sin(th);
+            k0 = std::sin((1 - t) * th) / s;
+            k1 = std::sin(t * th) / s;
+        }
+        double n = 0;
+        for (int i = 0; i < 4; ++i) {
+            a[i] = k0 * a[i] + k1 * bb[i];
+            n += a[i] * a[i];
+        }
+        n = std::sqrt(n);
+        for (int i = 0; i < 4; ++i) a[i] /= n;
     }
     bool init_ = false;
-    double y_[3] = {};
+    double q_[4] = {1, 0, 0, 0}, last_[4] = {1, 0, 0, 0}, w_[3] = {};
 };
 
 // 6 Werte: yaw, pitch, roll (Grad), x, y, z (cm)
 class HeadFilter {
 public:
-    HeadFilter() {
-        for (int i = 0; i < 3; ++i) f_[i].SetParams(0.8, 0.055);
-        for (int i = 3; i < 6; ++i) f_[i].SetParams(0.8, 0.083);
-    }
-
     void Reset() {
-        for (auto& f : f_) f.Reset();
+        rot_.Reset();
+        for (auto& f : pos_) f.Reset();
         for (auto& z : z_) z.Reset();
-        accRot_.Reset();
-        accPos_.Reset();
-        predInit_ = false;
+        moving_ = false;
     }
 
-    // Filterart: 0 = FaceTrack (One-Euro + Ruhe-Zone), 1 = Accela (opentrack)
-    void SetMode(int mode, double accRot, double accPos, double accRotDz, double accPosDz) {
-        if (mode != mode_) Reset();
-        mode_ = mode;
-        accRotThres_ = accRot;
-        accPosThres_ = accPos;
-        accRotDz_ = accRotDz;
-        accPosDz_ = accPosDz;
-    }
-    // Vorhersage: Bewegung um lead Sekunden fortschreiben (gleicht die Verzögerung von Kamera und Filter aus)
+    // Zusatz-Ruhe je Achse (1 = normal, 3 = dreimal so ruhig beim Stillhalten)
+    void SetCalm(const std::array<double, 6>& calm) { calm_ = calm; }
+
+    // Vorhersage: Bewegung um lead Sekunden fortschreiben (gleicht die Verzögerung der Kamera aus)
     void SetPrediction(double leadSec) { lead_ = leadSec; }
 
     void SetParams(double rotMinCutoff, double rotBeta, double posMinCutoff, double posBeta, double rotDeadzone,
                    double posDeadzone) {
-        for (int i = 0; i < 3; ++i) f_[i].SetParams(rotMinCutoff, rotBeta);
-        for (int i = 3; i < 6; ++i) f_[i].SetParams(posMinCutoff, posBeta);
+        rotMin_ = rotMinCutoff;
+        rotBeta_ = rotBeta;
+        for (auto& f : pos_) f.SetParams(posMinCutoff, posBeta);
         rotDz_ = rotDeadzone;
         posDz_ = posDeadzone;
     }
@@ -165,36 +208,21 @@ public:
         HeadPose p = raw;
         if (!raw.valid) return p;
         const double in[6] = {raw.yaw, raw.pitch, raw.roll, raw.x, raw.y, raw.z};
-        double o[6];
-        if (mode_ == 1) {
-            accRot_.Filter(in, o, accRotThres_, accRotDz_, true, dt);
-            accPos_.Filter(in + 3, o + 3, accPosThres_, accPosDz_, false, dt);
-        } else {
-            for (int i = 0; i < 6; ++i) {
-                const bool rot = i < 3;
-                o[i] = f_[i].Filter(in[i], dt);
-                // ab ~15 °/s bzw. 6 cm/s gilt der Kopf als "in Bewegung"
-                o[i] = z_[i].Filter(o[i], f_[i].Speed(), rot ? rotDz_ : posDz_, rot ? 15.0 : 6.0, dt);
-            }
+        double o[6], rotSpeed = 0;
+        rot_.Filter(in, o, rotMin_, rotBeta_, (calm_[0] + calm_[1] + calm_[2]) / 3.0, dt, rotSpeed);
+        for (int i = 0; i < 3; ++i) o[3 + i] = pos_[i].Filter(in[3 + i], dt, calm_[3 + i]);
+        // ab ~15 °/s bzw. 6 cm/s gilt der Kopf als "in Bewegung"
+        for (int i = 0; i < 6; ++i)
+            o[i] = i < 3 ? z_[i].Filter(o[i], rotSpeed, rotDz_, 15.0, dt)
+                         : z_[i].Filter(o[i], pos_[i - 3].Speed(), posDz_, 6.0, dt);
+        // Geschwindigkeit aus der geglätteten Haltung; begrenzt, damit nichts überschießt
+        for (int i = 0; i < 6; ++i) {
+            vel_[i] = moving_ && dt > 0 ? vel_[i] + 0.5 * ((o[i] - prev_[i]) / dt - vel_[i]) : 0.0;
+            prev_[i] = o[i];
+            const double lim = i < 3 ? 4.0 : 1.5;
+            o[i] += (std::max)(-lim, (std::min)(lim, vel_[i] * lead_));
         }
-        // Vorhersage aus der geglätteten Geschwindigkeit; begrenzt, damit nichts überschießt
-        if (predInit_ && dt > 0) {
-            for (int i = 0; i < 6; ++i) {
-                vel_[i] += 0.5 * ((o[i] - prev_[i]) / dt - vel_[i]);
-            }
-        } else {
-            for (double& v : vel_) v = 0;
-        }
-        for (int i = 0; i < 6; ++i) prev_[i] = o[i];
-        predInit_ = true;
-        if (lead_ > 0) {
-            for (int i = 0; i < 6; ++i) {
-                const double lim = i < 3 ? 4.0 : 1.5;
-                double add = vel_[i] * lead_;
-                add = add < -lim ? -lim : (add > lim ? lim : add);
-                o[i] += add;
-            }
-        }
+        moving_ = true;
         p.yaw = static_cast<float>(o[0]);
         p.pitch = static_cast<float>(o[1]);
         p.roll = static_cast<float>(o[2]);
@@ -229,15 +257,14 @@ private:
         while (a < -180.f) a += 360.f;
         return a;
     }
-    OneEuro f_[6];
+    QuatOneEuro rot_;
+    OneEuro pos_[3];
     SteadyZone z_[6];
-    Accela accRot_, accPos_;
-    int mode_ = 0;
-    double accRotThres_ = 1.7, accPosThres_ = 0.26, accRotDz_ = 0.1, accPosDz_ = 0.05;
-    double lead_ = 0;
-    bool predInit_ = false;
-    double vel_[6] = {}, prev_[6] = {};
+    std::array<double, 6> calm_{1, 1, 1, 1, 1, 1};
+    double rotMin_ = 0.8, rotBeta_ = 0.055;
     double rotDz_ = 0.6, posDz_ = 0.4;
+    double lead_ = 0, vel_[6] = {}, prev_[6] = {};
+    bool moving_ = false;
     HeadPose center_;
     bool hasCenter_ = false;
 };

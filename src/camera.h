@@ -2,11 +2,14 @@
 // Kamera-Zugriff über Windows Media Foundation, ohne externe Bibliotheken.
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 struct IMFSourceReader;
 struct IMFMediaSource;
+struct IUnknown;
+class CameraBackend;
 
 struct CameraMode {
     uint32_t width = 0;
@@ -47,13 +50,17 @@ struct CamPropInfo {
 
 class Camera {
 public:
-    Camera() = default;
+    Camera();
     ~Camera();
     Camera(const Camera&) = delete;
     Camera& operator=(const Camera&) = delete;
 
-    // Namen aller angeschlossenen Kameras.
+    // Alle angeschlossenen Kameras: zuerst normale Webcams, dann ältere und virtuelle (DirectShow),
+    // dann die PlayStation Eye und Kameras, denen der Treiber fehlt.
     static std::vector<std::wstring> ListDevices();
+    // Nummer zu einem gemerkten Namen; die Reihenfolge ändert sich beim An- und Abstecken
+    static int FindDevice(const std::wstring& name, int index);
+    static bool testDevices;  // nur camtest: alles über DirectShow zeigen, dazu eine künstliche PS3 Eye
 
     // Öffnet die Kamera und wählt den nativen Modus, der am besten passt.
     bool Open(int deviceIndex, uint32_t wantWidth, uint32_t wantHeight, double wantFps);
@@ -76,12 +83,16 @@ public:
     // Bildeinstellungen lesen / setzen (nur bei offener Kamera)
     bool GetControl(int p, CamPropInfo& info) const;
     bool SetControl(int p, long value, bool autoMode);
+    // Fester Startwert, wenn nichts eingestellt ist: Belichtung so lang, wie es die Bildrate zulässt
+    long StartValue(int p, const CamPropInfo& i) const;
     // Eigenes Einstellungsfenster des Kameratreibers (alle Regler des Herstellers)
     void ShowDriverDialog(void* ownerHwnd);
 
 private:
     IMFSourceReader* reader_ = nullptr;
     IMFMediaSource* source_ = nullptr;
+    std::unique_ptr<CameraBackend> ext_;  // Kamera, die nicht über Media Foundation läuft
+    IUnknown* Controls() const;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     double fps_ = 0.0;

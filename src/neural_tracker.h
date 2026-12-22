@@ -31,7 +31,8 @@ public:
     NeuralTracker();
     ~NeuralTracker();
 
-    bool Init(const std::wstring& dir, int threads, std::string& error);
+    // smallModel: das kleine Pose-Modell nehmen, wenn es da ist (für Face + Neural net)
+    bool Init(const std::wstring& dir, int threads, bool smallModel, std::string& error);
     NeuralResult Process(const Frame& frame);
     void Reset() {
         haveRoi_ = haveLocRoi_ = false;
@@ -43,7 +44,7 @@ public:
 
     // Liegen die Dateien da? (Ordner models\neuralnet neben der exe)
     static bool Installed(const std::wstring& dir);
-    static std::wstring PoseFile(const std::wstring& dir);
+    static std::wstring PoseFile(const std::wstring& dir, bool smallModel = false);
 
 private:
     struct Impl;
