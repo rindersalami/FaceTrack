@@ -261,13 +261,13 @@ private:
 inline std::unique_ptr<UsbLink> OpenUsbLink(const std::wstring& target, uint16_t vid, uint16_t pid) {
     const size_t c = target.find(L':');
     const std::wstring kind = target.substr(0, c), path = c == std::wstring::npos ? L"" : target.substr(c + 1);
-    if (!path.empty() && (kind == L"winusb" || kind == L"libusbk")) {
-        auto l = std::make_unique<WinUsbLink>();
-        if (l->Open(path, kind == L"libusbk")) return l;
-    }
-    if (kind == L"libusbk" || kind == L"libusb0") {  // libusb0.dll kennt beide Treiber
-        auto l = std::make_unique<Libusb0Link>();
-        if (l->Open(vid, pid)) return l;
-    }
+    // Erst der gemeldete Treiber, dann die anderen: angesteckt und irgendwie erreichbar genügt
+    if (!path.empty())
+        for (const bool k : {kind == L"libusbk", kind != L"libusbk"}) {
+            auto l = std::make_unique<WinUsbLink>();
+            if (l->Open(path, k)) return l;
+        }
+    auto l = std::make_unique<Libusb0Link>();  // libusb0.dll kennt auch libusbK
+    if (l->Open(vid, pid)) return l;
     return nullptr;
 }

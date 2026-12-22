@@ -130,6 +130,8 @@ target_link_libraries(nntest PRIVATE ${ORT_DIR}/lib/onnxruntime.lib mfplat mf mf
 # Filter-Test (Regler, Face + Neural net)
 add_executable(filtertest tools/filtertest.cpp src/settings.cpp)
 target_include_directories(filtertest PRIVATE src)
+add_executable(ps3test tools/ps3test.cpp)
+target_include_directories(ps3test PRIVATE src)
 
 # IR-Punkt-Tracker-Test (künstliche Bilder)
 add_executable(pointtest tools/pointtest.cpp src/point_tracker.cpp)

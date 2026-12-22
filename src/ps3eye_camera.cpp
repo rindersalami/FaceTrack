@@ -9,6 +9,7 @@
 #include <cwctype>
 
 #include "camera_backend.h"
+#include "ps3eye_pick.h"
 #include "ps3eye_shared.h"
 
 #pragma comment(lib, "setupapi.lib")
@@ -32,28 +33,38 @@ std::wstring Prop(HDEVINFO set, SP_DEVINFO_DATA& d, DWORD prop) {
     return b;
 }
 
-// Die USB-Treiber legen die GUID ihrer Schnittstelle in der Registry ab
-std::wstring InterfacePath(HDEVINFO set, SP_DEVINFO_DATA& d) {
-    HKEY k = SetupDiOpenDevRegKey(set, &d, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
-    if (k == INVALID_HANDLE_VALUE) return {};
-    wchar_t text[256] = {};
-    DWORD len = sizeof(text) - 4;
-    if (RegQueryValueExW(k, L"DeviceInterfaceGUIDs", nullptr, nullptr, reinterpret_cast<BYTE*>(text), &len) != ERROR_SUCCESS) {
-        len = sizeof(text) - 4;
-        if (RegQueryValueExW(k, L"DeviceInterfaceGUID", nullptr, nullptr, reinterpret_cast<BYTE*>(text), &len) != ERROR_SUCCESS)
-            text[0] = 0;
-    }
-    RegCloseKey(k);
-    GUID g;
+std::wstring DeviceId(DEVINST dev) {
     wchar_t id[MAX_DEVICE_ID_LEN] = {};
-    if (!text[0] || FAILED(CLSIDFromString(text, &g)) ||
-        CM_Get_Device_IDW(d.DevInst, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS)
-        return {};
-    ULONG n = 0;
-    if (CM_Get_Device_Interface_List_SizeW(&n, &g, id, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || n < 2) return {};
-    std::vector<wchar_t> list(n);
-    if (CM_Get_Device_Interface_ListW(&g, id, list.data(), n, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) return {};
-    return list.data();
+    return CM_Get_Device_IDW(dev, id, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS ? id : L"";
+}
+
+// Die USB-Treiber legen die GUIDs ihrer Schnittstelle in der Registry ab; fehlen sie, helfen die festen GUIDs
+std::wstring InterfacePath(HDEVINFO set, SP_DEVINFO_DATA& d) {
+    std::vector<std::wstring> guids;
+    HKEY k = SetupDiOpenDevRegKey(set, &d, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+    if (k != INVALID_HANDLE_VALUE) {
+        for (const wchar_t* value : {L"DeviceInterfaceGUIDs", L"DeviceInterfaceGUID"}) {
+            wchar_t text[512] = {};
+            DWORD len = sizeof(text) - 4;
+            if (RegQueryValueExW(k, value, nullptr, nullptr, reinterpret_cast<BYTE*>(text), &len) != ERROR_SUCCESS) continue;
+            for (const wchar_t* t = text; *t; t += wcslen(t) + 1) guids.push_back(t);
+        }
+        RegCloseKey(k);
+    }
+    guids.push_back(L"{DEE824EF-729B-4A0E-9C14-B7117D33A817}");  // WinUSB
+    guids.push_back(L"{A5DCBF10-6530-11D2-901F-00C04FB951ED}");  // USB-Gerät allgemein
+    std::wstring id = DeviceId(d.DevInst);
+    for (const std::wstring& text : guids) {
+        GUID g;
+        ULONG n = 0;
+        if (id.empty() || FAILED(CLSIDFromString(text.c_str(), &g)) ||
+            CM_Get_Device_Interface_List_SizeW(&n, &g, id.data(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || n < 2)
+            continue;
+        std::vector<wchar_t> list(n);
+        if (CM_Get_Device_Interface_ListW(&g, id.data(), list.data(), n, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS && list[0])
+            return list.data();
+    }
+    return {};
 }
 
 class Ps3Eye final : public CameraBackend {
@@ -171,8 +182,7 @@ std::vector<UsbCamera> ListUsbCameras() {
     HDEVINFO set = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
     if (set == INVALID_HANDLE_VALUE) return out;
     SP_DEVINFO_DATA d{sizeof(d)};
-    std::vector<UsbCamera> whole;  // PS3 Eye als ganzes Gerät, nur wenn es keinen Video-Teil (MI_00) gibt
-    bool part = false;
+    std::vector<Ps3Node> eyes;
     for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &d); ++i) {
         const std::wstring hw = Upper(Prop(set, d, SPDRP_HARDWAREID));
         const std::wstring service = Upper(Prop(set, d, SPDRP_SERVICE));
@@ -180,25 +190,16 @@ std::vector<UsbCamera> ListUsbCameras() {
         CM_Get_DevNode_Status(&status, &problem, d.DevInst, 0);
         const bool bare = problem != 0 || service.empty();
         if (hw.find(L"VID_1415&PID_2000") != std::wstring::npos) {
-            const bool video = hw.find(L"&MI_00") != std::wstring::npos;
-            if (!video && hw.find(L"&MI_") != std::wstring::npos) continue;  // Mikrofon
-            UsbCamera c;
-            c.name = L"PlayStation Eye";
-            if (!problem) {
-                const std::wstring path = InterfacePath(set, d);
-                if (service == L"WINUSB" && !path.empty()) c.path = L"winusb:" + path;
-                else if (service == L"LIBUSBK") c.path = L"libusbk:" + path;
-                else if (service == L"LIBUSB0") c.path = L"libusb0:";
-                else if (!service.empty() && service != L"WINUSB" && service != L"USBCCGP") continue;  // anderer Kameratreiber
-            }
-            if (c.path.empty()) {
-                c.name += L"  (driver needed)";
-                c.problem = "The PlayStation Eye needs a USB driver. Install it once with the free tool Zadig: "
-                            "Options > List All Devices, choose the camera (Interface 0), libusbK, Install.";
-            }
-            part = part || video;
-            if (video) out.push_back(c);
-            else if (!c.path.empty() || service != L"USBCCGP") whole.push_back(c);
+            Ps3Node n;
+            DEVINST dev = d.DevInst;
+            if (hw.find(L"&MI_") != std::wstring::npos) CM_Get_Parent(&dev, d.DevInst, 0);
+            n.camera = Upper(DeviceId(dev));
+            n.hardware = hw;
+            n.service = service;
+            n.filters = Upper(Prop(set, d, SPDRP_UPPERFILTERS) + L" " + Prop(set, d, SPDRP_LOWERFILTERS));
+            n.broken = problem != 0;
+            if (!n.broken) n.path = InterfacePath(set, d);
+            eyes.push_back(n);
             continue;
         }
         if (!bare) continue;
@@ -214,7 +215,8 @@ std::vector<UsbCamera> ListUsbCameras() {
             out.push_back({std::wstring(name) + L"  (no driver)", L"",
                            "Windows has no working driver for this camera. Install the driver from its manufacturer."});
     }
-    if (!part) out.insert(out.end(), whole.begin(), whole.end());
+    const std::vector<UsbCamera> ps3 = PickPs3(eyes);
+    out.insert(out.begin(), ps3.begin(), ps3.end());
     SetupDiDestroyDeviceInfoList(set);
     return out;
 }

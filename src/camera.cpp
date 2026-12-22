@@ -111,8 +111,13 @@ std::vector<Device> Enumerate() {
             known |= s.path.empty() ? out[i].name == s.name : PathKey(out[i].id) == PathKey(s.path);
         if (!known) out.push_back({Way::kDShow, s.name, s.moniker, {}});
     }
+    bool eyeListed = false;  // PS3 Eye mit eigenem Kameratreiber (z. B. CL-Eye) steht schon als Webcam da
+    for (const Device& d : out) {
+        const std::wstring t = PathKey(d.name + L" " + d.id);
+        eyeListed |= t.find(L"ps3") != std::wstring::npos || t.find(L"vid_1415&pid_2000") != std::wstring::npos;
+    }
     for (const UsbCamera& u : ListUsbCameras())
-        out.push_back({u.path.empty() ? Way::kNone : Way::kPs3, u.name, u.path, u.problem});
+        if (!(u.otherDriver && eyeListed)) out.push_back({u.path.empty() ? Way::kNone : Way::kPs3, u.name, u.path, u.problem});
     if (Camera::testDevices) out.push_back({Way::kPs3, L"PlayStation Eye (test)", L"test", {}});
     return out;
 }

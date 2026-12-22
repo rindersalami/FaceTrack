@@ -36,6 +36,8 @@ struct UsbCamera {
     std::wstring name;
     std::wstring path;   // leer: kein passender Treiber
     std::string problem; // was dann zu tun ist
+    bool ps3 = false;
+    bool otherDriver = false;  // ein anderer Kameratreiber (z. B. CL-Eye) hat sie, sie kann schon als Webcam in der Liste stehen
 };
 std::vector<UsbCamera> ListUsbCameras();
 std::unique_ptr<CameraBackend> OpenPs3Eye(const std::wstring& path, double fps, std::string& error);
