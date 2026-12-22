@@ -79,11 +79,8 @@ void Settings::ResetAxis(int a) {
         case kRoll:  s.maxIn = 30; s.maxOut = 30; break;   // 1:1
         default:     s.maxIn = 15; s.maxOut = 25; break;   // cm
     }
-    // Leicht S-förmig: in der Mitte ruhig, außen schneller
-    s.curve.points.clear();
-    s.curve.points.push_back({s.maxIn * 0.25f, s.maxOut * 0.15f});
-    s.curve.points.push_back({s.maxIn * 0.6f, s.maxOut * 0.55f});
-    s.curve.points.push_back({s.maxIn, s.maxOut});
+    s.linear = false;
+    s.curve.SetSoft(s.maxIn, s.maxOut);
     s.MirrorToNeg();
 }
 
@@ -117,7 +114,6 @@ bool Settings::Load(const std::wstring& f) {
     compact = GetInt(L"Anzeige", L"Kompakt", compact, f) != 0;
     trayHintShown = GetInt(L"Anzeige", L"TrayHinweis", trayHintShown, f) != 0;
     autoProfile = GetInt(L"Anzeige", L"ProfilProSpiel", autoProfile, f) != 0;
-    udpOut = GetInt(L"Ausgabe", L"OpenTrackUDP", udpOut, f) != 0;
     for (int p = 0; p < kCamProps; ++p) {
         const std::wstring k = std::wstring(kCamKeys[p]);
         const int v = GetInt(L"Bild", k.c_str(), kUnset, f);
@@ -125,8 +121,6 @@ bool Settings::Load(const std::wstring& f) {
         camSet[p] = v != kUnset && GetInt(L"Bild", (k + L"Auto").c_str(), 0, f) == 0;
         camValue[p] = camSet[p] ? v : 0;
     }
-    udpPort = GetInt(L"Ausgabe", L"Port", udpPort, f);
-    if (udpPort < 1 || udpPort > 65535) udpPort = 4242;
     keyCenter = GetHotkey(L"Zentrieren", keyCenter, f);
     keyToggle = GetHotkey(L"AnAus", keyToggle, f);
     keyCenter2 = GetHotkey(L"Zentrieren2", keyCenter2, f);
@@ -161,6 +155,14 @@ bool Settings::Load(const std::wstring& f) {
         s.maxInNeg = GetFloat(sec.c_str(), L"MaxEingangMinus", s.maxInNeg, f);
         s.maxOutNeg = GetFloat(sec.c_str(), L"MaxAusgangMinus", s.maxOutNeg, f);
         ReadPoints(L"PunkteMinus", s.curveNeg);
+        const int lin = GetInt(sec.c_str(), L"Linear", -1, f);
+        s.linear = lin == 1;
+        // Ältere Datei: eine gerade Linie war dort die Kurve selbst. Custom beginnt dann mit der weichen Form.
+        if (lin < 0 && s.curve.IsLinear(s.maxIn, s.maxOut) && s.curveNeg.IsLinear(s.maxInNeg, s.maxOutNeg)) {
+            s.linear = true;
+            s.curve.SetSoft(s.maxIn, s.maxOut);
+            s.curveNeg.SetSoft(s.maxInNeg, s.maxOutNeg);
+        }
     }
     return true;
 }
@@ -191,14 +193,12 @@ bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Anzeige", L"Kompakt", compact ? 1 : 0, f);
     PutInt(L"Anzeige", L"TrayHinweis", trayHintShown ? 1 : 0, f);
     PutInt(L"Anzeige", L"ProfilProSpiel", autoProfile ? 1 : 0, f);
-    PutInt(L"Ausgabe", L"OpenTrackUDP", udpOut ? 1 : 0, f);
     WritePrivateProfileSectionW(L"Bild", L"", f.c_str());  // nicht gesetzte Werte entfernen
     for (int p = 0; p < kCamProps; ++p) {
         if (!camSet[p]) continue;
         const std::wstring k = std::wstring(kCamKeys[p]);
         PutInt(L"Bild", k.c_str(), camValue[p], f);
     }
-    PutInt(L"Ausgabe", L"Port", udpPort, f);
     PutHotkey(L"Zentrieren", keyCenter, f);
     PutHotkey(L"AnAus", keyToggle, f);
     PutHotkey(L"Zentrieren2", keyCenter2, f);
@@ -219,6 +219,7 @@ bool Settings::Save(const std::wstring& f) const {
             }
             WritePrivateProfileStringW(sec.c_str(), key, pts.c_str(), f.c_str());
         };
+        PutInt(sec.c_str(), L"Linear", s.linear ? 1 : 0, f);
         WritePoints(L"Punkte", s.curve);
         PutInt(sec.c_str(), L"Getrennt", s.linked ? 0 : 1, f);
         PutFloat(sec.c_str(), L"MaxEingangMinus", s.maxInNeg, f);

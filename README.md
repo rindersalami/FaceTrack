@@ -15,11 +15,10 @@ FaceTrack tracks your face with any webcam and DCS sees it as a TrackIR device.
 - Two filters: Easy (rotation and movement) and Custom (all sliders)
 - Fixed exposure, with a hint when the image is too dark or too bright; image settings (exposure, gain, brightness, contrast, anti-flicker …) with live picture
 - 250 Hz smooth output, landmark pre-filter, adaptive smoothing with reaction control and anti-shake when still
-- Response curves per axis (yaw, pitch, roll, X, Y, Z), separately for the - and + side or symmetric, invert, limits
+- Response curves per axis (yaw, pitch, roll, X, Y, Z), separately for the - and + side or symmetric, invert, limits; switch between Linear and your own Custom curve, which is kept in the profile
 - Hotkeys for keyboard, mouse buttons and joystick / HOTAS – also while DCS is in the foreground
 - Camera resolution / frame rate selection and field-of-view calibration
 - Start / stop tracking by button, hotkey or tray menu
-- Optional extra output to opentrack ("UDP over network") for other games
 - Profiles in `Documents\FaceTrack`
 - Tray icon, single instance, installer with uninstaller
 

@@ -14,7 +14,7 @@ add_executable(camtest
   src/main.cpp
   src/camera.cpp src/dshow_camera.cpp src/ps3eye_camera.cpp
 )
-target_link_libraries(camtest PRIVATE ws2_32 mfplat mf mfreadwrite mfuuid ole32 gdi32 user32)
+target_link_libraries(camtest PRIVATE mfplat mf mfreadwrite mfuuid ole32 gdi32 user32)
 
 # FaceTrack: Oberfläche + Tracking (ONNX Runtime + OpenSeeFace-Modelle)
 set(ORT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime)
@@ -33,7 +33,7 @@ add_executable(facetrack WIN32
   src/dcs_output.cpp
 )
 target_include_directories(facetrack PRIVATE ${ORT_DIR}/include)
-target_link_libraries(facetrack PRIVATE ${ORT_DIR}/lib/onnxruntime.lib ws2_32 mfplat mf mfreadwrite mfuuid ole32 gdi32 user32
+target_link_libraries(facetrack PRIVATE ${ORT_DIR}/lib/onnxruntime.lib mfplat mf mfreadwrite mfuuid ole32 gdi32 user32
   advapi32 comctl32 shell32 winmm dwmapi uxtheme comdlg32 dinput8 dxguid gdiplus)
 
 # Etappe 4: eigene TrackIR-kompatible Schnittstelle für DCS

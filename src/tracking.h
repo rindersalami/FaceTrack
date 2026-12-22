@@ -100,9 +100,6 @@ private:
     uint64_t targetSeq_ = 0;
     std::atomic<bool> run_{false};
     std::atomic<bool> centerRequest_{false};
-    void SendUdp(const float in[6], int port);
-    uintptr_t udpSock_ = ~static_cast<uintptr_t>(0);  // SOCKET, ungültig
-    bool udpWsa_ = false;
     std::atomic<bool> paused_{false};
     std::atomic<bool> zeroHeld_{false};
 

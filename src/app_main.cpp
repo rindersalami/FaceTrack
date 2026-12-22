@@ -64,8 +64,6 @@ enum Id {
     IdCamMode,
     IdCalibDist,
     IdCalibrate,
-    IdUdpOut,
-    IdUdpPort,
     // Profile
     IdProfileSave = 180,
     IdProfileImport,
@@ -77,7 +75,7 @@ enum Id {
     IdInvert,
     IdMaxIn,
     IdMaxOut,
-    IdResetAxis,
+    IdCustom,
     IdLinear,
     IdCurveNeg,
     IdMaxInNeg,
@@ -544,6 +542,13 @@ void SyncSides(bool fromNeg) {
     RedrawCurves();
 }
 
+void UpdateCurveMode() {
+    const bool lin = g.s.axis[g.axis].linear;
+    ui::ButtonSetSelected(Ctl(IdLinear), lin);
+    ui::ButtonSetSelected(Ctl(IdCustom), !lin);
+    RedrawCurves();
+}
+
 void ShowAxis(int a) {
     g.axis = a;
     g.loading = true;
@@ -552,6 +557,7 @@ void ShowAxis(int a) {
     ui::ToggleSet(Ctl(IdEnabled), ax.enabled);
     ui::ToggleSet(Ctl(IdInvert), ax.invert);
     ui::ToggleSet(Ctl(IdLinked), ax.linked);
+    UpdateCurveMode();
     g.loading = false;
     FillAxisCombos();
     CurveEditorSetAxis(g.curve, &ax, IsRotation(a), false);
@@ -562,9 +568,6 @@ void ShowAxis(int a) {
 void FillFov() {
     g.loading = true;
     FillCombo(Ctl(IdFov), kFovs, 8, g.s.fov, L"°");
-    const float ports[] = {4242, 5555};
-    FillCombo(Ctl(IdUdpPort), ports, 2, static_cast<float>(g.s.udpPort), L"");
-    ui::ToggleSet(Ctl(IdUdpOut), g.s.udpOut);
     g.loading = false;
 }
 
@@ -738,13 +741,6 @@ void Calibrate() {
 // Eingetippter oder gewählter Wert für Max. Kopf / Max. DCS / Bildwinkel übernehmen
 void ApplyComboValue(int id, float v) {
     if (v <= 0) return;
-    if (id == IdUdpPort) {
-        const int p = static_cast<int>(v);
-        if (p < 1 || p > 65535 || p == g.s.udpPort) return;
-        g.s.udpPort = p;
-        SettingsChanged();
-        return;
-    }
     if (id == IdFov) {
         v = v < 20 ? 20 : (v > 160 ? 160 : v);
         if (std::fabs(v - g.s.fov) < 0.01f) return;
@@ -1541,9 +1537,6 @@ void PaintSettings(HWND h) {
             Label(mem, kL, 424, 130, L"default " + Num(kDefaultFov) + L"°");
             Para(mem, kL, 470, kR - kL, 40,
                  L"Sit normally, enter your distance to the camera and click Calibrate.  Again after changing the resolution.");
-            Cap(mem, kL, 574, 300, L"UDP output");
-            Label(mem, 372, 580, 200, L"Port");
-            Para(mem, kL, 640, kR - kL, 20, L"Sends your head movement to other programs on this PC.");
             break;
         case kPageImage: {
             Para(mem, kL, 50, kR - kL, 20, L"Even light on your face gives the calmest tracking.");
@@ -1603,8 +1596,8 @@ void CreateSettingsControls() {
     OnPage(kPageAxes, ui::Toggle(w, IdEnabled, L"Enabled", kL, rowY, 110, 30));
     OnPage(kPageAxes, ui::Toggle(w, IdInvert, L"Invert", kL + 124, rowY, 110, 30));
     OnPage(kPageAxes, ui::Toggle(w, IdLinked, L"Symmetric", kL + 248, rowY, 130, 30));
-    OnPage(kPageAxes, ui::Button(w, IdLinear, L"Linear", kR - 200, rowY - 1, 96, 32));
-    OnPage(kPageAxes, ui::Button(w, IdResetAxis, L"Default", kR - 96, rowY - 1, 96, 32));
+    OnPage(kPageAxes, ui::Button(w, IdLinear, L"Linear", kR - 200, rowY - 1, 96, 32, ui::kSegment));
+    OnPage(kPageAxes, ui::Button(w, IdCustom, L"Custom", kR - 96, rowY - 1, 96, 32, ui::kSegment));
 
     // Glättung
     {
@@ -1637,8 +1630,6 @@ void CreateSettingsControls() {
         SendMessageW(dist, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((std::to_wstring(cm) + L" cm").c_str()));
     SendMessageW(dist, CB_SETCURSEL, 3, 0);  // 70 cm
     OnPage(kPageCamera, ui::Button(w, IdCalibrate, L"Calibrate", 504, 389, 130, 32, ui::kPrimary));
-    OnPage(kPageCamera, ui::Toggle(w, IdUdpOut, L"Send via UDP", kL, 600, 260, 30));
-    OnPage(kPageCamera, ui::Combo(w, IdUdpPort, 372, 600, 120, 30, true));
 
     // Bild
     {
@@ -1801,10 +1792,6 @@ void OnCommand(int id, int code) {
         case IdProfileGame:
             SaveProfileForGame();
             break;
-        case IdUdpOut:
-            g.s.udpOut = ui::ToggleGet(Ctl(IdUdpOut));
-            SettingsChanged();
-            break;
         case IdHideCam:
             g.s.hideCamera = ui::ToggleGet(Ctl(IdHideCam));
             SettingsChanged();
@@ -1849,7 +1836,6 @@ void OnCommand(int id, int code) {
         case IdMaxInNeg:
         case IdMaxOutNeg:
         case IdFov:
-        case IdUdpPort:
             if (code == CBN_SELCHANGE) {
                 ApplyComboValue(id, ComboValue(Ctl(id), true));
             } else if (code == CBN_EDITCHANGE) {
@@ -1859,19 +1845,14 @@ void OnCommand(int id, int code) {
                 KillTimer(g.wnd, kTimerEdit);
                 g.pendingEdit = 0;
                 ApplyComboValue(id, ComboValue(Ctl(id), false));
-                if (id == IdFov || id == IdUdpPort) FillFov();
+                if (id == IdFov) FillFov();
                 else FillAxisCombos();
             }
             break;
         case IdLinear:
-            ax.curve.SetLinear(ax.maxIn, ax.maxOut);
-            ax.curveNeg.SetLinear(ax.maxInNeg, ax.maxOutNeg);
-            RedrawCurves();
-            SettingsChanged();
-            break;
-        case IdResetAxis:
-            g.s.ResetAxis(g.axis);
-            ShowAxis(g.axis);
+        case IdCustom:  // die eigene Kurve bleibt gespeichert
+            ax.linear = id == IdLinear;
+            UpdateCurveMode();
             SettingsChanged();
             break;
         case IdSmoothRot:
@@ -1973,6 +1954,7 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_CURVE_CHANGED:
             SyncSides(static_cast<int>(wp) == IdCurveNeg);
+            UpdateCurveMode();
             SettingsChanged();
             return 0;
         case WM_CTLCOLORLISTBOX:

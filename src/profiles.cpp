@@ -309,7 +309,8 @@ bool ImportOpenTrack(const std::wstring& path, const Settings& base, const std::
         std::wstring how;
         if (haveSpline && pts.empty()) {
             ax.enabled = false;  // leere Kurve gibt in opentrack immer 0 aus
-            ax.curve.SetLinear(ax.maxIn, ax.maxOut);
+            ax.linear = true;
+            ax.curve.SetSoft(ax.maxIn, ax.maxOut);
             how = L"off (empty curve)";
         } else if (haveSpline) {
             float maxY = 0;
@@ -322,11 +323,13 @@ bool ImportOpenTrack(const std::wstring& path, const Settings& base, const std::
             if (!haveOut) ax.maxOut = (std::min)(hi, (std::max)(d.maxOut, std::ceil(maxY)));
             if (c.points.empty()) c.SetLinear(ax.maxIn, ax.maxOut);
             c.Sort();
+            ax.linear = false;
             ax.curve = c;
             how = std::to_wstring(c.points.size()) + L" curve points";
         } else {
             if (!haveOut) ax.maxOut = ax.maxIn;  // keine Angaben: 1:1
-            ax.curve.SetLinear(ax.maxIn, ax.maxOut);
+            ax.linear = true;
+            ax.curve.SetSoft(ax.maxIn, ax.maxOut);
             how = L"linear";
         }
         ax.MirrorToNeg();

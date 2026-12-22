@@ -108,10 +108,47 @@ static bool Fusion() {
     return maxJump < 2.0 && errSide < 3.0 && quiet && alone > 20 && alone < 60;
 }
 
+// Linear / Custom: die eigene Kurve bleibt beim Umschalten und im Profil erhalten
+static bool CurveModes() {
+    wchar_t dir[MAX_PATH], file[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    GetTempFileNameW(dir, L"ftk", 0, file);
+    bool ok = true;
+    auto Check = [&](const char* what, bool good) {
+        std::printf("  %-44s %s\n", what, good ? "ok" : "FEHLER");
+        ok = ok && good;
+    };
+    auto Near = [](float a, float b) { return std::fabs(a - b) < 0.1f; };
+    Settings a;
+    AxisSettings& y = a.axis[kYaw];
+    y.curve.points = {{14, 22}, {45, 180}};
+    y.curveNeg.points = {{20, 10}, {45, 180}};
+    const float plus = y.Map(14), minus = y.Map(-20);
+    y.linear = true;
+    Check("Linear: gerade Linie, begrenzt", Near(y.Map(22.5f), 90) && Near(y.Map(-22.5f), -90) && Near(y.Map(99), 180));
+    a.Save(file);
+    Settings b;
+    b.Load(file);
+    AxisSettings& z = b.axis[kYaw];
+    Check("Linear im Profil gespeichert", z.linear && Near(z.Map(22.5f), 90));
+    z.linear = false;
+    Check("Custom kommt aus dem Profil zurueck", Near(z.Map(14), plus) && Near(z.Map(-20), minus) && z.curve.points.size() == 2);
+    // ältere Profile kennen "Linear" nicht
+    for (const wchar_t* sec : {L"Achse_Yaw", L"Achse_Pitch"}) WritePrivateProfileStringW(sec, L"Linear", nullptr, file);
+    for (const wchar_t* key : {L"Punkte", L"PunkteMinus"}) WritePrivateProfileStringW(L"Achse_Pitch", key, L"30.00:90.00;", file);
+    Settings c;
+    c.Load(file);
+    Check("altes Profil: eigene Kurve bleibt", !c.axis[kYaw].linear && Near(c.axis[kYaw].Map(14), plus));
+    Check("altes Profil: gerade Linie wird Linear", c.axis[kPitch].linear && Near(c.axis[kPitch].Map(-15), -45));
+    DeleteFileW(file);
+    return ok;
+}
+
 int main() {
     bool ok = Sweep(1);
     ok = Sweep(3) && ok;
     ok = Fusion() && ok;
+    ok = CurveModes() && ok;
     std::printf(ok ? "OK\n" : "FEHLER\n");
     return ok ? 0 : 1;
 }

@@ -22,6 +22,14 @@ public:
         points.push_back({maxIn, maxOut});
     }
 
+    // Leicht S-förmig: in der Mitte ruhig, außen schneller
+    void SetSoft(float maxIn, float maxOut) {
+        points = {{maxIn * 0.25f, maxOut * 0.15f}, {maxIn * 0.6f, maxOut * 0.55f}, {maxIn, maxOut}};
+    }
+    bool IsLinear(float maxIn, float maxOut) const {
+        return points.size() == 1 && std::fabs(points[0].in - maxIn) < 0.02f && std::fabs(points[0].out - maxOut) < 0.02f;
+    }
+
     void Sort() {
         std::sort(points.begin(), points.end(), [](const CurvePoint& a, const CurvePoint& b) { return a.in < b.in; });
         // doppelte Eingänge entfernen

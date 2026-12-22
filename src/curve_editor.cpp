@@ -55,7 +55,7 @@ void FromPx(const RECT& p, int x, int y, const EditorData* d, float& in, float& 
 
 int HitPoint(HWND h, int x, int y) {
     EditorData* d = Data(h);
-    if (!d || !d->axis) return -1;
+    if (!d || !d->axis || d->axis->linear) return -1;
     const RECT p = Plot(h);
     const Curve& c = Cv(d);
     for (size_t i = 0; i < c.points.size(); ++i) {
@@ -151,7 +151,7 @@ void Paint(HWND h) {
         const int steps = p.right - p.left;
         for (int i = 0; i <= steps; ++i) {
             const float in = mi * i / steps;
-            float out = cv.Map(in);
+            float out = a.MapSide(in, d->neg);
             out = out > mo ? mo : out;
             const int x = ToPx(p, in, mi, flip), y = ToPy(p, out, mo);
             if (i == 0) MoveToEx(mem, x, y, nullptr);
@@ -162,11 +162,11 @@ void Paint(HWND h) {
 
         // Punkte
         for (const auto& pt : cv.points)
-            ui::Dot(mem, ToPx(p, pt.in, mi, flip), ToPy(p, pt.out, mo), kPointR, ui::C.text);
+            if (!a.linear) ui::Dot(mem, ToPx(p, pt.in, mi, flip), ToPy(p, pt.out, mo), kPointR, ui::C.text);
 
         // Werte des gegriffenen (oder überfahrenen) Punkts direkt daneben
         const int sel = d->drag >= 0 ? d->drag : d->hover;
-        if (sel >= 0 && sel < static_cast<int>(cv.points.size())) {
+        if (!a.linear && sel >= 0 && sel < static_cast<int>(cv.points.size())) {
             const CurvePoint& pt = cv.points[sel];
             const int x = ToPx(p, pt.in, mi, flip), y = ToPy(p, pt.out, mo);
             ui::Dot(mem, x, y, kPointR + 2, ui::C.accent);
@@ -194,7 +194,7 @@ void Paint(HWND h) {
         if (d->liveValid && mySide) {
             float in = std::fabs(d->live);
             in = in > mi ? mi : in;
-            float out = cv.Map(in);
+            float out = a.MapSide(in, d->neg);
             out = out > mo ? mo : out;
             const int x = ToPx(p, in, mi, flip), y = ToPy(p, out, mo);
             HPEN live = CreatePen(PS_DOT, 1, ui::C.good);
@@ -239,6 +239,11 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             if (!d || !d->axis) return 0;
             const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            if (d->axis->linear) {  // erster Klick holt nur die eigene Kurve zurück, ohne sie zu ändern
+                d->axis->linear = false;
+                Notify(h);
+                return 0;
+            }
             int hit = HitPoint(h, x, y);
             if (hit < 0) {
                 const RECT p = Plot(h);

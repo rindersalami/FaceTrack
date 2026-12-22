@@ -1,4 +1,3 @@
-#include <winsock2.h>  // vor windows.h (über tracking.h)
 #include "tracking.h"
 
 #include <algorithm>
@@ -262,28 +261,6 @@ void TrackingEngine::OutputLoop() {
     if (lowRes) timeEndPeriod(1);
 }
 
-// opentrack "UDP over network": 6 double (x, y, z in cm, yaw, pitch, roll in Grad) an localhost.
-// Gesendet wird die geglättete, zentrierte Kopfbewegung ohne unsere Kurven: die macht dann opentrack.
-void TrackingEngine::SendUdp(const float in[6], int port) {
-    if (udpSock_ == INVALID_SOCKET) {
-        WSADATA wd;
-        if (!udpWsa_) {
-            if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return;
-            udpWsa_ = true;
-        }
-        udpSock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (udpSock_ == INVALID_SOCKET) return;
-    }
-    // opentrack-Richtungen wie bei TrackIR (gleiche Vorzeichen wie unsere DCS-Ausgabe)
-    double d[6] = {in[3] * kBaseSign[3], in[4] * kBaseSign[4], in[5] * kBaseSign[5],
-                   in[0] * kBaseSign[0], in[1] * kBaseSign[1], in[2] * kBaseSign[2]};
-    sockaddr_in to{};
-    to.sin_family = AF_INET;
-    to.sin_port = htons(static_cast<u_short>(port));
-    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sendto(udpSock_, reinterpret_cast<const char*>(d), sizeof(d), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
-}
-
 void TrackingEngine::Stop() {
     run_ = false;
     if (thread_.joinable()) thread_.join();
@@ -294,10 +271,6 @@ void TrackingEngine::Stop() {
         camWasAuto_[p] = false;
     }
     cam_.Close();
-    if (udpSock_ != INVALID_SOCKET) {
-        closesocket(udpSock_);
-        udpSock_ = INVALID_SOCKET;
-    }
     // DCS soll nicht auf dem letzten Blick stehen bleiben: Mitte senden
     HeadPose zero;
     zero.valid = true;
@@ -539,7 +512,6 @@ void TrackingEngine::Loop() {
         if (centered.valid) {
             const float in[kNumAxes] = {centered.yaw, centered.pitch, centered.roll,
                                         centered.x, centered.y, centered.z};
-            if (cfg.udpOut) SendUdp(in, cfg.udpPort);
             for (int a = 0; a < kNumAxes; ++a) {
                 const AxisSettings& ax = cfg.axis[a];
                 out[a] = ax.enabled ? ax.Map(in[a]) : 0.0f;

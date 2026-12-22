@@ -20,13 +20,21 @@ struct AxisSettings {
     bool invert = false;
     float maxIn = 30;    // größter Eingang im Diagramm (Grad bzw. cm)
     float maxOut = 90;   // größter Ausgang im Diagramm (Grad bzw. cm)
+    // Linear: gerade Linie bis maxIn / maxOut. Die eigene Kurve (curve, curveNeg) bleibt dabei erhalten.
+    bool linear = false;
     Curve curve;         // + Seite (bei linked für beide Seiten)
     // - Seite (links / unten / ...), nur benutzt, wenn linked == false
     bool linked = false;  // "Symmetric": Änderung an einer Seite gilt für beide
     float maxInNeg = 30, maxOutNeg = 90;
     Curve curveNeg;
 
-    float Map(float x) const { return (!linked && x < 0) ? curveNeg.Map(x) : curve.Map(x); }
+    float Map(float x) const { return MapSide(x, !linked && x < 0); }
+    float MapSide(float x, bool neg) const {
+        if (!linear) return (neg ? curveNeg : curve).Map(x);
+        const float in = neg ? maxInNeg : maxIn, out = neg ? maxOutNeg : maxOut;
+        const float t = in > 0 ? x / in : 0.0f;
+        return out * (t < -1 ? -1.0f : (t > 1 ? 1.0f : t));
+    }
     void MirrorToNeg() {
         maxInNeg = maxIn;
         maxOutNeg = maxOut;
@@ -85,10 +93,6 @@ struct Settings {
     static constexpr int kCamProps = 8;
     bool camSet[kCamProps] = {};
     int camValue[kCamProps] = {};
-
-    // Zusätzlich an opentrack senden (Eingang "UDP over network"), DCS bleibt direkt
-    bool udpOut = false;
-    int udpPort = 4242;
 
     // Tasten
     Hotkey keyCenter{MOD_CONTROL | MOD_SHIFT, 'C'};
