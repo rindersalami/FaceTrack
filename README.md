@@ -30,9 +30,11 @@ Start FaceTrack, then start DCS – that is all.
 
 ## PlayStation Eye (PS3)
 
-Windows has no driver for this camera. Install the WinUSB driver once with [Zadig](https://zadig.akeo.ie):
-*Options > List All Devices*, choose the camera (Interface 0), *WinUSB*, *Install*. It then appears in the camera list.
-For IR tracking the camera also needs its IR filter removed. Not yet tested with a real camera.
+Windows has no driver for this camera. FaceTrack works with the usual ones: **libusbK**, **libusb-win32** and **WinUSB**.
+If the camera is already set up with one of them (the "PS3 Eye open driver"), nothing has to be changed.
+Otherwise install it once with [Zadig](https://zadig.akeo.ie): *Options > List All Devices*, choose the camera
+(Interface 0), *libusbK*, *Install*. The camera then appears in the list. For IR tracking its IR filter must be removed.
+Only one program can use the camera at a time. Not yet tested with a real camera.
 
 ## Optional: neuralnet model
 

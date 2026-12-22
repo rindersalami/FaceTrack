@@ -32,8 +32,8 @@ std::wstring Prop(HDEVINFO set, SP_DEVINFO_DATA& d, DWORD prop) {
     return b;
 }
 
-// WinUSB-Geräte haben ihre Schnittstellen-GUID in der Registry (legt der Treiber an)
-std::wstring WinUsbPath(HDEVINFO set, SP_DEVINFO_DATA& d) {
+// Die USB-Treiber legen die GUID ihrer Schnittstelle in der Registry ab
+std::wstring InterfacePath(HDEVINFO set, SP_DEVINFO_DATA& d) {
     HKEY k = SetupDiOpenDevRegKey(set, &d, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
     if (k == INVALID_HANDLE_VALUE) return {};
     wchar_t text[256] = {};
@@ -184,11 +184,17 @@ std::vector<UsbCamera> ListUsbCameras() {
             if (!video && hw.find(L"&MI_") != std::wstring::npos) continue;  // Mikrofon
             UsbCamera c;
             c.name = L"PlayStation Eye";
-            if (service == L"WINUSB" && !problem) c.path = WinUsbPath(set, d);
+            if (!problem) {
+                const std::wstring path = InterfacePath(set, d);
+                if (service == L"WINUSB" && !path.empty()) c.path = L"winusb:" + path;
+                else if (service == L"LIBUSBK") c.path = L"libusbk:" + path;
+                else if (service == L"LIBUSB0") c.path = L"libusb0:";
+                else if (!service.empty() && service != L"WINUSB" && service != L"USBCCGP") continue;  // anderer Kameratreiber
+            }
             if (c.path.empty()) {
                 c.name += L"  (driver needed)";
-                c.problem = "The PlayStation Eye needs the WinUSB driver. Install it once with the free tool Zadig: "
-                            "Options > List All Devices, choose the camera (Interface 0), WinUSB, Install.";
+                c.problem = "The PlayStation Eye needs a USB driver. Install it once with the free tool Zadig: "
+                            "Options > List All Devices, choose the camera (Interface 0), libusbK, Install.";
             }
             part = part || video;
             if (video) out.push_back(c);

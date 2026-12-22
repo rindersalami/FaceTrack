@@ -1,4 +1,4 @@
-// FaceTrackPS3Eye: liest die PlayStation Eye (OV534 / OV772x) über WinUSB und gibt FaceTrack Graubilder.
+// FaceTrackPS3Eye: liest die PlayStation Eye (OV534 / OV772x) über USB und gibt FaceTrack Graubilder.
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Eigenes Programm, weil es auf GPL-Code beruht (FaceTrack selbst steht unter MIT). Registerwerte und Ablauf aus:
@@ -8,17 +8,16 @@
 //     Based on a prototype written by Mark Ferrell; PS3 Eye camera enhanced by Richard Kaswy;
 //     brightness, contrast, awb, agc, aec controls added by Max Thrun
 //   PS3EYEDriver           https://github.com/inspirit/PS3EYEDriver
-// Changed for FaceTrack in 2026 (WinUSB statt libusb, Ausgabe über gemeinsamen Speicher).
+// Changed for FaceTrack in 2026 (eigener USB-Zugriff statt libusb, Ausgabe über gemeinsamen Speicher).
 //
 // This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public
 // License as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later
 // version. This program is distributed WITHOUT ANY WARRANTY. See COPYING.txt.
 //
-// Aufruf (macht FaceTrack): FaceTrackPS3Eye.exe <Speichername> <Prozess-ID> <Gerätepfad | test>
+// Aufruf (macht FaceTrack): FaceTrackPS3Eye.exe <Speichername> <Prozess-ID> <winusb:Pfad | libusbk:Pfad | libusb0: | test>
 
 #include <windows.h>
 #include <mmsystem.h>
-#include <winusb.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +25,7 @@
 
 #include "../src/ps3eye_shared.h"
 #include "ps3eye_stream.h"
+#include "usb_link.h"
 
 #pragma comment(lib, "winusb.lib")
 #pragma comment(lib, "winmm.lib")
@@ -184,26 +184,9 @@ const Rate kRates[] = {{75, 0x01, 0x81, 0x02}, {60, 0x00, 0x41, 0x04}, {50, 0x01
 
 class Eye {
 public:
-    ~Eye() {
-        if (usb_) WinUsb_Free(usb_);
-        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-    }
-    bool Open(const wchar_t* path) {
-        file_ = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
-        if (file_ == INVALID_HANDLE_VALUE || !WinUsb_Initialize(file_, &usb_)) return false;
-        ULONG ms = 500;
-        WinUsb_SetPipePolicy(usb_, 0, PIPE_TRANSFER_TIMEOUT, sizeof(ms), &ms);
-        USB_INTERFACE_DESCRIPTOR d{};
-        if (!WinUsb_QueryInterfaceSettings(usb_, 0, &d)) return false;
-        for (UCHAR i = 0; i < d.bNumEndpoints; ++i) {
-            WINUSB_PIPE_INFORMATION p{};
-            if (WinUsb_QueryPipe(usb_, 0, i, &p) && p.PipeType == UsbdPipeTypeBulk && (p.PipeId & 0x80) && p.MaximumPacketSize) {
-                pipe_ = p.PipeId;
-                break;
-            }
-        }
-        return pipe_ != 0;
+    bool Open(const wchar_t* target) {
+        usb_ = OpenUsbLink(target, 0x1415, 0x2000);
+        return usb_ != nullptr;
     }
 
     bool Init() {
@@ -216,7 +199,7 @@ public:
         int id = SensorRead(0x0a) << 8;
         SensorRead(0x0b);
         id |= SensorRead(0x0b);
-        if ((id & 0xfff0) != 0x7720) return false;
+        if (id == 0 || id == 0xffff) return false;  // sonst 0x772x
         for (const auto& r : ov534_reg_initdata) Write(r[0], r[1]);
         Led(true);
         for (const auto& r : ov772x_reg_initdata) SensorWrite(r[0], r[1]);
@@ -248,78 +231,51 @@ public:
         for (int r = 0x42; r <= 0x44; ++r) SensorWrite(static_cast<uint8_t>(r), 128);
         SensorWrite(0x0c, static_cast<uint8_t>((SensorRead(0x0c) & ~0xc0) | 0xc0));  // nicht spiegeln
         Led(true);
-        WinUsb_ResetPipe(usb_, pipe_);
+        usb_->StartReading();
         return Write(0xe0, 0x00);
     }
 
     // Bilder lesen, bis FaceTrack fertig ist
     int Run() {
-        constexpr int kN = 5;
-        constexpr ULONG kSize = 65536;
+        constexpr int kN = UsbLink::kReads;
+        constexpr uint32_t kSize = 65536;
         std::vector<uint8_t> buf(static_cast<size_t>(kN) * kSize);
-        OVERLAPPED ov[kN] = {};
-        ULONG none = 0;
-        WinUsb_SetPipePolicy(usb_, pipe_, PIPE_TRANSFER_TIMEOUT, sizeof(none), &none);
+        auto Part = [&](int i) { return &buf[static_cast<size_t>(i) * kSize]; };
         bool ok = true;
-        auto Submit = [&](int i) {
-            const HANDLE e = ov[i].hEvent;
-            ov[i] = OVERLAPPED{};
-            ov[i].hEvent = e;
-            ResetEvent(e);
-            return WinUsb_ReadPipe(usb_, pipe_, &buf[static_cast<size_t>(i) * kSize], kSize, nullptr, &ov[i]) ||
-                   GetLastError() == ERROR_IO_PENDING;
-        };
-        for (int i = 0; i < kN; ++i) {
-            ov[i].hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            ok = Submit(i) && ok;
-        }
+        for (int i = 0; i < kN; ++i) ok = ok && usb_->Submit(i, Part(i), kSize);
         FrameAssembler frames(kPs3W * kPs3H);
         LONG gain = g_mem->gain, exposure = g_mem->exposure;
         ULONGLONG lastFrame = GetTickCount64();
         for (int i = 0; ok && !Stop();) {
-            if (WaitForSingleObject(ov[i].hEvent, 100) == WAIT_OBJECT_0) {
-                ULONG n = 0;
-                if (!WinUsb_GetOverlappedResult(usb_, &ov[i], &n, FALSE)) {
-                    ok = false;  // abgesteckt
-                    break;
-                }
-                frames.Feed(&buf[static_cast<size_t>(i) * kSize], n, [&](const uint8_t* b) {
+            const int n = usb_->Wait(i, 100);
+            if (n == UsbLink::kError) {
+                ok = false;  // abgesteckt
+                break;
+            }
+            if (n >= 0) {
+                frames.Feed(Part(i), static_cast<size_t>(n), [&](const uint8_t* b) {
                     Publish(b);
                     lastFrame = GetTickCount64();
                     InterlockedCompareExchange(&g_mem->state, kPs3Running, kPs3Starting);
                 });
-                ok = Submit(i);
+                ok = usb_->Submit(i, Part(i), kSize);
                 i = (i + 1) % kN;
             }
             if (GetTickCount64() - lastFrame > 4000) ok = false;
             if (g_mem->gain != gain) Gain(gain = g_mem->gain);
             if (g_mem->exposure != exposure) Exposure(exposure = g_mem->exposure);
         }
-        WinUsb_AbortPipe(usb_, pipe_);
-        for (OVERLAPPED& o : ov) {
-            ULONG n = 0;
-            WinUsb_GetOverlappedResult(usb_, &o, &n, TRUE);
-            CloseHandle(o.hEvent);
-        }
+        usb_->CancelAll();
         Write(0xe0, 0x09);
         Led(false);
         return ok ? 0 : Fail("The PlayStation Eye sends no image. Plug it directly into the PC, not into a hub.");
     }
 
 private:
-    bool Control(UCHAR type, uint8_t reg, uint8_t& v) {
-        WINUSB_SETUP_PACKET s{};
-        s.RequestType = type;
-        s.Request = 1;
-        s.Index = reg;
-        s.Length = 1;
-        ULONG n = 0;
-        return WinUsb_ControlTransfer(usb_, s, &v, 1, &n, nullptr) != 0;
-    }
-    bool Write(uint8_t reg, uint8_t v) { return Control(0x40, reg, v); }
+    bool Write(uint8_t reg, uint8_t v) { return usb_->Control(0x40, 1, reg, v); }
     uint8_t Read(uint8_t reg) {
         uint8_t v = 0;
-        Control(0xc0, reg, v);
+        usb_->Control(0xc0, 1, reg, v);
         return v;
     }
     void SensorWait() {
@@ -356,9 +312,7 @@ private:
         SensorWrite(0x10, static_cast<uint8_t>(v << 1));
     }
 
-    HANDLE file_ = INVALID_HANDLE_VALUE;
-    WINUSB_INTERFACE_HANDLE usb_ = nullptr;
-    UCHAR pipe_ = 0;
+    std::unique_ptr<UsbLink> usb_;
 };
 
 // Künstliche Kamera zum Prüfen ohne Gerät: drei helle Punkte (wie der IR-Clip), Bilder als USB-Pakete
