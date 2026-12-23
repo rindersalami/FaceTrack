@@ -5,7 +5,7 @@
 // Console options:
 //   facetrack.exe --register      register NPClient64.dll in the registry
 //   facetrack.exe --unregister    unregister (restores the previous entry)
-//   facetrack.exe --test 10 [--model N]   measure for 10 seconds without a window
+//   facetrack.exe --test 10 [--model N] [--calibrate]   measure for 10 seconds without a window
 //   facetrack.exe --import-dry FILE       show what an opentrack import would take over
 //   facetrack.exe --quit          exit a running FaceTrack
 //
@@ -83,12 +83,12 @@ enum Id {
     IdLinked,
     IdSwap,
     // Glättung
-    IdSmoothRot = 240,
-    IdSmoothPos,
-    IdAutoProfile,
+    IdAutoProfile = 242,
     IdTracker,
     IdPointModel,
     IdPointThresh,
+    IdPointMin,
+    IdPointMax,
     IdProfileGame,
     // Tasten
     IdKeyCenter = 260,
@@ -111,6 +111,7 @@ enum Id {
     IdFilterMode = 440,
     IdCustFirst = 450,  // 450..457
     IdAccFirst = 460,   // 460..463
+    IdCamCalibrate = 470,
 };
 
 enum Page { kPageAxes, kPageSmoothing, kPageHotkeys, kPageCamera, kPageImage, kPageProfiles, kNumPages };
@@ -163,10 +164,7 @@ struct TrackerInfo {
     int id;
     const wchar_t* name;
 };
-const TrackerInfo kTrackers[] = {{0, L"Face Track"}, {1, L"Neuralnet Track"},
-                                 {3, L"Face + Neuralnet Track"}, {2, L"IR Track"}};
-bool NeedsNeural(int tracker) { return tracker == 1 || tracker == 3; }
-bool UsesFace(int tracker) { return tracker == 0 || tracker == 3; }
+const TrackerInfo kTrackers[] = {{0, L"Face Track"}, {1, L"Neuralnet Track"}, {2, L"IR Track"}};
 const RECT kStatsRect = {20, 548, 540, 644};
 const RECT kHeaderRect = {0, 0, kMainW, 64};
 
@@ -216,7 +214,7 @@ struct FilterInfo {
     int id;
     const wchar_t* name;
 };
-const FilterInfo kFilters[] = {{2, L"Accela"}, {0, L"Easy"}, {1, L"Custom"}};
+const FilterInfo kFilters[] = {{2, L"Accela"}, {1, L"Custom"}};
 struct AccelaSlider {
     float Settings::AccelaSettings::*value;
     float lo, step;
@@ -251,6 +249,8 @@ const CustomSlider kCust[] = {
     {&Settings::Custom::centerCalm, L"Steady in the center", L"Right = calmer turning while you look ahead."},
     {&Settings::Custom::predict, L"Prediction", L"Hides camera delay.  0 = off, too high overshoots."}};
 constexpr int kNumCust = sizeof(kCust) / sizeof(kCust[0]);
+constexpr int kIrW = 250;  // Kamera-Seite, IR: drei Regler nebeneinander
+int IrX(int i) { return 286 + i * (kIrW + 20); }
 int CustX(int i) { return i < 4 ? kL : kR - kCustW; }
 int CustY(int i) { return 104 + (i % 4) * 96; }
 
@@ -597,7 +597,7 @@ void FillFov() {
 }
 
 void SelectTracker() {
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 3; ++i)
         if (kTrackers[i].id == g.s.tracker) SendMessageW(Ctl(IdTracker), CB_SETCURSEL, i, 0);
 }
 
@@ -632,15 +632,18 @@ void FillDevices() {
 }
 
 void SelectFilter() {
-    for (int i = 0; i < 3; ++i)
-        if (kFilters[i].id == g.s.filterMode) SendMessageW(Ctl(IdFilterMode), CB_SETCURSEL, i, 0);
+    // Custom gibt es nur bei Face Track
+    HWND c = Ctl(IdFilterMode);
+    SendMessageW(c, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < (g.s.tracker == 0 ? 2 : 1); ++i) {
+        SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kFilters[i].name));
+        if (kFilters[i].id == g.s.Filter()) SendMessageW(c, CB_SETCURSEL, i, 0);
+    }
 }
 
 void LoadControls() {
     g.loading = true;
     ui::ToggleSet(Ctl(IdHideCam), g.s.hideCamera);
-    ui::SliderSet(Ctl(IdSmoothRot), g.s.smoothRot);
-    ui::SliderSet(Ctl(IdSmoothPos), g.s.smoothPos);
     SelectTracker();
     SelectFilter();
     for (int i = 0; i < kNumAcc; ++i)
@@ -648,6 +651,8 @@ void LoadControls() {
     for (int i = 0; i < kNumCust; ++i) ui::SliderSet(Ctl(IdCustFirst + i), g.s.custom.*kCust[i].value);
     SendMessageW(Ctl(IdPointModel), CB_SETCURSEL, g.s.pointModel, 0);
     ui::SliderSet(Ctl(IdPointThresh), g.s.pointThreshold);
+    ui::SliderSet(Ctl(IdPointMin), static_cast<int>(std::lround(g.s.pointMin * 2)));
+    ui::SliderSet(Ctl(IdPointMax), static_cast<int>(std::lround(g.s.pointMax)));
     ui::ToggleSet(Ctl(IdAutoProfile), g.s.autoProfile);
     ShowModeCtls();
     LoadKeys();
@@ -811,6 +816,11 @@ void KeepGlobal(Settings& n, const Settings& from) {
     n.keyCenter2 = from.keyCenter2;
     n.keyToggle = from.keyToggle;
     n.keyToggle2 = from.keyToggle2;
+    // Das Bild hängt von Kamera und Raum ab, nicht vom Spiel. IR braucht ein dunkles Bild, das bleibt getrennt.
+    if (n.device == from.device && n.deviceName == from.deviceName && (n.tracker == 2) == (from.tracker == 2)) {
+        std::copy(std::begin(from.camSet), std::end(from.camSet), n.camSet);
+        std::copy(std::begin(from.camValue), std::end(from.camValue), n.camValue);
+    }
 }
 
 void SaveAll() {
@@ -994,8 +1004,8 @@ void Pill(HDC dc, RECT r, const std::wstring& text, COLORREF dot, COLORREF fg) {
 // Licht auf dem Gesicht: sagen, was zu tun ist
 const wchar_t* LightText(Light l) {
     switch (l) {
-        case Light::kDark: return L"Too dark \x2013 more light or more Gain";
-        case Light::kBright: return L"Too bright \x2013 less light or less Gain";
+        case Light::kDark: return L"Too dark \x2013 calibrate the image or add light";
+        case Light::kBright: return L"Too bright \x2013 calibrate the image or reduce light";
         case Light::kGood: return L"Light perfect";
         default: return L"";
     }
@@ -1214,6 +1224,7 @@ void RefreshCamPage() {
     if (onPage) {
         ShowWindow(Ctl(IdCamDefaults), g.engine.Running() ? SW_SHOW : SW_HIDE);
         ShowWindow(Ctl(IdCamDriver), g.engine.Running() ? SW_SHOW : SW_HIDE);
+        ShowWindow(Ctl(IdCamCalibrate), g.engine.Running() && g.s.tracker != 2 ? SW_SHOW : SW_HIDE);
     }
     g.loading = false;
     InvalidateRect(g.set, nullptr, FALSE);
@@ -1239,6 +1250,38 @@ void CamDefaults() {
     }
     SettingsChanged();
     RefreshCamPage();
+}
+
+// Kalibrierung fertig: die gefundenen Werte bleiben fest und gelten für alle Profile
+void CheckImageCalibration() {
+    static int seen = 0;
+    static CalState was = CalState::kIdle;
+    if (g.live.cal != was) {
+        was = g.live.cal;
+        ui::ButtonSetText(Ctl(IdCamCalibrate), was == CalState::kRunning ? L"Calibrating \x2026" : L"Calibrate image");
+        if (g.set) InvalidateRect(g.set, nullptr, FALSE);
+    }
+    if (g.live.calRuns < seen) seen = 0;  // Kamera neu gestartet
+    if (g.live.calRuns == seen) return;
+    seen = g.live.calRuns;
+    for (int p = 0; p < kNumCamProps; ++p) {
+        CamPropInfo i;
+        if (p == kCamPowerLine || !g.engine.CamGet(p, i)) continue;
+        g.s.camSet[p] = true;
+        g.s.camValue[p] = static_cast<int>(i.value);
+    }
+    SettingsChanged();
+    RefreshCamPage();
+}
+
+std::wstring CalText(CalState c) {
+    switch (c) {
+        case CalState::kRunning: return L"Look at the camera and hold still.";
+        case CalState::kGood: return L"Done. The values stay fixed.";
+        case CalState::kDark: return L"Still too dark. Add light in front of you and calibrate again.";
+        case CalState::kBright: return L"Still too bright. Reduce the light and calibrate again.";
+        default: return L"Sets the image once for your light. Click again when the light changes.";
+    }
 }
 
 void PaintImage(HWND h) {
@@ -1474,7 +1517,6 @@ void CreateMainControls() {
 
     ui::Combo(g.wnd, IdTracker, 112, 667, 200, 30);
     ui::Combo(g.wnd, IdFilterMode, 376, 667, 148, 30);
-    for (const FilterInfo& t : kFilters) SendMessageW(Ctl(IdFilterMode), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.name));
     for (const TrackerInfo& t : kTrackers) SendMessageW(Ctl(IdTracker), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.name));
     ui::Combo(g.wnd, IdProfile, 112, 723, 260, 30);
     ui::Button(g.wnd, IdOpenSettings, L"Settings  \u203A", 384, 722, 140, 32);
@@ -1519,7 +1561,7 @@ void PaintSettings(HWND h) {
             break;
         }
         case kPageSmoothing: {
-            if (g.s.filterMode == 2) {
+            if (g.s.Filter() == 2) {
                 Para(mem, kL, 58, kR - kL, 20, L"Smoothing: right = calmer, more delay.  Deadzone: ignores tiny movements.");
                 Cap(mem, kL, 92, 400, L"Rotation  (yaw, pitch, roll)");
                 Cap(mem, kL, 304, 400, L"Movement  (X, Y, Z)");
@@ -1531,18 +1573,12 @@ void PaintSettings(HWND h) {
                              DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                     Label(mem, kL, y + 50, 300, L"default " + AccText(k, Defaults().accela.*kAcc[k].value));
                 }
-            } else if (g.s.filterMode == 1) {
+            } else {
                 Para(mem, kL, 58, kR - kL, 20, L"Set everything yourself.");
                 for (int k = 0; k < kNumCust; ++k) {
                     Cap(mem, CustX(k), CustY(k), kCustW, kCust[k].cap);
                     Para(mem, CustX(k), CustY(k) + 52, kCustW, 20, kCust[k].info);
                 }
-            } else {
-                Para(mem, kL, 58, kR - kL, 20, L"Left = direct, right = calm.  Fast moves always come through.");
-                Cap(mem, kL, 104, 400, L"Rotation");
-                Para(mem, kL, 156, kR - kL, 20, L"Yaw, pitch, roll.");
-                Cap(mem, kL, 200, 400, L"Movement");
-                Para(mem, kL, 252, kR - kL, 20, L"X, Y, Z.");
             }
             break;
         }
@@ -1568,10 +1604,12 @@ void PaintSettings(HWND h) {
             Cap(mem, kL, 150, 300, L"Resolution");
             Para(mem, kL, 206, kR - kL, 20, L"60 fps: smoother, about twice the CPU.");
             if (g.s.tracker == 2) {
-                Cap(mem, kL, 250, 300, L"IR model");
-                Cap(mem, 360, 250, 300, L"Threshold");
-                Para(mem, kL, 306, kR - kL, 20, L"Lower the exposure until only the IR points are bright, then raise the threshold.");
-            } else if (!UsesFace(g.s.tracker)) {
+                Cap(mem, kL, 250, 220, L"IR model");
+                Cap(mem, IrX(0), 250, kIrW, L"Threshold  " + std::to_wstring(g.s.pointThreshold));
+                Cap(mem, IrX(1), 250, kIrW, L"Min. point size  " + Num(g.s.pointMin) + L" px");
+                Cap(mem, IrX(2), 250, kIrW, L"Max. point size  " + Num(g.s.pointMax) + L" px");
+                Para(mem, kL, 306, kR - kL, 20, L"Lower the exposure until only the IR points are bright.  The 3 brightest points count.");
+            } else if (g.s.tracker == 1) {
                 Cap(mem, kL, 250, 300, L"Model");
                 Para(mem, kL, 276, kR - kL, 20, L"Neuralnet Track: no options.");
             } else {
@@ -1599,8 +1637,10 @@ void PaintSettings(HWND h) {
                 else
                     Label(mem, kCamX, y + 26, 380, L"not available");
             }
-            Para(mem, kImgX, kImgY + kImgH + 16, kImgW, 200,
-                 L"Tips:  Light from the front.  Keep Exposure short, a long one lowers the fps.  Too dark: more Gain.  "
+            if (g.s.tracker != 2)
+                Para(mem, kImgX + 176, kImgY + kImgH + 16, kImgW - 176, 40, CalText(g.live.cal));
+            Para(mem, kImgX, kImgY + kImgH + 72, kImgW, 100,
+                 L"Tips:  Light from the front.  Exposure stops where the fps would drop.  Too dark: more Gain.  "
                  L"Anti-flicker: 50 Hz in Europe.");
             break;
         }
@@ -1654,8 +1694,6 @@ void CreateSettingsControls() {
             ui::SliderHideValue(s);
             OnPage(kPageSmoothing, s);
         }
-        OnPage(kPageSmoothing, ui::Slider(w, IdSmoothRot, kL, 126, kR - kL, 30));
-        OnPage(kPageSmoothing, ui::Slider(w, IdSmoothPos, kL, 222, kR - kL, 30));
         for (int i = 0; i < kNumCust; ++i)
             OnPage(kPageSmoothing, ui::Slider(w, IdCustFirst + i, CustX(i), CustY(i) + 22, kCustW, 30));
     }
@@ -1672,10 +1710,15 @@ void CreateSettingsControls() {
     OnPage(kPageCamera, ui::Combo(w, IdCamMode, kL, 170, kR - kL, 30));
     OnPage(kPageCamera, ui::Combo(w, IdModel, kL, 270, kR - kL, 30));
     {
-        HWND pm = OnPage(kPageCamera, ui::Combo(w, IdPointModel, kL, 270, 300, 30));
+        HWND pm = OnPage(kPageCamera, ui::Combo(w, IdPointModel, kL, 270, 240, 30));
         for (const wchar_t* t : {L"Clip  \x00B7  3 points on the side", L"Cap  \x00B7  3 points on the peak"})
             SendMessageW(pm, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
-        OnPage(kPageCamera, ui::Slider(w, IdPointThresh, 360, 270, kR - 360, 30));
+        const int ids[] = {IdPointThresh, IdPointMin, IdPointMax}, steps[] = {255, 40, 100};
+        for (int i = 0; i < 3; ++i) {
+            HWND s = OnPage(kPageCamera, ui::Slider(w, ids[i], IrX(i), 270, kIrW, 30));
+            ui::SliderMax(s, steps[i]);
+            ui::SliderHideValue(s);
+        }
     }
     OnPage(kPageCamera, ui::Combo(w, IdFov, kL, 390, 120, 30, true));
     HWND dist = OnPage(kPageCamera, ui::Combo(w, IdCalibDist, 372, 390, 120, 30, true));
@@ -1703,6 +1746,7 @@ void CreateSettingsControls() {
             ui::SliderHideValue(OnPage(kPageImage, ui::Slider(w, IdCamSlider + p, kCamX, y, kR - kCamX, 30)));
         }
         const int by = kCamRowY + kNumCamProps * kCamRowH + 8;
+        OnPage(kPageImage, ui::Button(w, IdCamCalibrate, L"Calibrate image", kImgX, kImgY + kImgH + 14, 160, 34, ui::kPrimary));
         OnPage(kPageImage, ui::Button(w, IdCamDefaults, L"Camera defaults", kCamX, by, 170, 32));
         OnPage(kPageImage, ui::Button(w, IdCamDriver, L"More camera settings \x2026", kCamX + 180, by, 220, 32));
     }
@@ -1719,20 +1763,26 @@ void CreateSettingsControls() {
 // Nur zeigen, was zum gewählten Tracker und Filter gehört
 void ShowModeCtls() {
     if (!g.set) return;
-    const bool flt = g.page == kPageSmoothing, custom = g.s.filterMode == 1;
-    for (int id : {IdSmoothRot, IdSmoothPos}) ShowWindow(Ctl(id), flt && g.s.filterMode == 0 ? SW_SHOW : SW_HIDE);
-    for (int i = 0; i < kNumAcc; ++i) ShowWindow(Ctl(IdAccFirst + i), flt && g.s.filterMode == 2 ? SW_SHOW : SW_HIDE);
+    const bool flt = g.page == kPageSmoothing, custom = g.s.Filter() == 1;
+    for (int i = 0; i < kNumAcc; ++i) ShowWindow(Ctl(IdAccFirst + i), flt && !custom ? SW_SHOW : SW_HIDE);
     for (int i = 0; i < kNumCust; ++i) ShowWindow(Ctl(IdCustFirst + i), flt && custom ? SW_SHOW : SW_HIDE);
     const bool cam = g.page == kPageCamera;
-    ShowWindow(Ctl(IdModel), cam && UsesFace(g.s.tracker) ? SW_SHOW : SW_HIDE);
+    ShowWindow(Ctl(IdModel), cam && g.s.tracker == 0 ? SW_SHOW : SW_HIDE);
     ShowWindow(Ctl(IdPointModel), cam && g.s.tracker == 2 ? SW_SHOW : SW_HIDE);
-    ShowWindow(Ctl(IdPointThresh), cam && g.s.tracker == 2 ? SW_SHOW : SW_HIDE);
+    for (int id : {IdPointThresh, IdPointMin, IdPointMax}) ShowWindow(Ctl(id), cam && g.s.tracker == 2 ? SW_SHOW : SW_HIDE);
 }
 
 // ---------- Befehle ----------
 
 void OnCommand(int id, int code) {
     if (g.loading) return;
+    if (id == IdCamCalibrate && code == BN_CLICKED) {
+        g.engine.CalibrateImage();
+        return;
+    }
+    if (g.live.cal == CalState::kRunning && ((id >= IdCamSlider && id < IdCamSlider + kNumCamProps) || id == IdCamPower ||
+                                             id == IdCamDefaults || id == IdCamDriver))
+        return;  // Bild wird gerade eingestellt
     if (id >= IdCamSlider && id < IdCamSlider + kNumCamProps && code == ui::kSliderChanged) {
         const int p = id - IdCamSlider;
         if (g.cam[p].supported) SetCam(p, CamFromSlider(g.cam[p], ui::SliderGet(Ctl(id))));
@@ -1766,7 +1816,8 @@ void OnCommand(int id, int code) {
         for (int p = 0; p < kNumCamProps; ++p) {
             CamPropInfo i;
             if (g.engine.CamGet(p, i) && (i.value != g.cam[p].value || i.isAuto)) {
-                if (i.isAuto) g.engine.CamSet(p, i.value);  // Automatik bleibt aus
+                i.value = (std::min)(i.value, i.max);  // Belichtung nie so lang, dass die fps sinken
+                g.engine.CamSet(p, i.value);           // Automatik bleibt aus
                 g.s.camSet[p] = true;
                 g.s.camValue[p] = static_cast<int>(i.value);
             }
@@ -1808,9 +1859,9 @@ void OnCommand(int id, int code) {
         case IdTracker:
             if (code == CBN_SELCHANGE) {
                 const LRESULT i = SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0);
-                if (i < 0 || i > 3) break;
+                if (i < 0 || i > 2) break;
                 const int sel = kTrackers[i].id;
-                if (NeedsNeural(sel) && !ModelInstalled(4)) {
+                if (sel == 1 && !ModelInstalled(4)) {
                     MessageBoxW(DialogOwner(),
                                 L"The neuralnet model is not installed.\nIt belongs in models\\neuralnet next to facetrack.exe.",
                                 L"FaceTrack", MB_ICONINFORMATION);
@@ -1820,7 +1871,12 @@ void OnCommand(int id, int code) {
                     break;
                 }
                 if (sel == g.s.tracker) break;
+                if ((sel == 2) != (g.s.tracker == 2))  // IR braucht ein dunkles Bild, das Gesicht ein helles
+                    std::fill(std::begin(g.s.camSet), std::end(g.s.camSet), false);
                 g.s.tracker = sel;
+                g.loading = true;
+                SelectFilter();
+                g.loading = false;
                 ShowModeCtls();
                 if (g.set) InvalidateRect(g.set, nullptr, FALSE);
                 SettingsChanged();
@@ -1830,7 +1886,7 @@ void OnCommand(int id, int code) {
         case IdFilterMode:
             if (code == CBN_SELCHANGE) {
                 const LRESULT i = SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0);
-                if (i < 0 || i > 2) break;
+                if (i < 0 || i > 1 || g.s.tracker != 0) break;
                 g.s.filterMode = kFilters[i].id;
                 ShowModeCtls();
                 if (g.set) InvalidateRect(g.set, nullptr, FALSE);
@@ -1844,9 +1900,15 @@ void OnCommand(int id, int code) {
             }
             break;
         case IdPointThresh:
+        case IdPointMin:
+        case IdPointMax:
             if (code == ui::kSliderChanged) {
-                g.s.pointThreshold = ui::SliderGet(Ctl(id));
+                const int v = ui::SliderGet(Ctl(id));
+                if (id == IdPointThresh) g.s.pointThreshold = v;
+                else if (id == IdPointMin) g.s.pointMin = (std::max)(0.5f, v / 2.0f);
+                else g.s.pointMax = static_cast<float>((std::max)(1, v));
                 SettingsChanged();
+                InvalidateRect(g.set, nullptr, FALSE);
             }
             break;
         case IdAutoProfile:
@@ -1918,13 +1980,6 @@ void OnCommand(int id, int code) {
             ax.linear = id == IdLinear;
             UpdateCurveMode();
             SettingsChanged();
-            break;
-        case IdSmoothRot:
-        case IdSmoothPos:
-            if (code == ui::kSliderChanged) {
-                (id == IdSmoothRot ? g.s.smoothRot : g.s.smoothPos) = ui::SliderGet(Ctl(id));
-                SettingsChanged();
-            }
             break;
         case IdKeyCenter:
         case IdKeyCenter2:
@@ -2116,6 +2171,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 const bool setVisible = g.set && IsWindowVisible(g.set) && !IsIconic(g.set);
                 const bool imagePage = setVisible && g.page == kPageImage;
                 g.live = g.engine.Snapshot((visible && !g.s.hideCamera) || imagePage);
+                CheckImageCalibration();
                 AutoProfileForGame();
                 if (imagePage) {
                     InvalidateRect(g.image, nullptr, FALSE);
@@ -2259,6 +2315,30 @@ int ConsoleMain(int argc, wchar_t** argv) {
     if (!g.engine.Start(g.s, err)) {
         std::printf("Error: %s\n", err.c_str());
         return 1;
+    }
+    if (HasFlag(argc, argv, L"--calibrate")) {  // Bild einstellen, nur anzeigen, nichts speichern
+        auto print = [](const char* when) {
+            std::printf("%s:", when);
+            for (int p = 0; p < kNumCamProps; ++p) {
+                CamPropInfo i;
+                if (g.engine.CamGet(p, i))
+                    std::printf("  %s %ld (%ld..%ld)", ToUtf8(kCamNames[p]).c_str(), i.value, i.min, i.max);
+            }
+            const LiveState st = g.engine.Snapshot(false);
+            std::printf("  | light %d  fps %.1f\n", st.lightLevel, st.stats.fps);
+        };
+        Sleep(2500);
+        print("before");
+        g.engine.CalibrateImage();
+        int ms = 0;
+        while (g.engine.Snapshot(false).calRuns == 0 && ms < 45000) {
+            Sleep(20);
+            ms += 20;
+        }
+        const CalState c = g.engine.Snapshot(false).cal;
+        Sleep(1500);
+        print("after");
+        std::printf("result %s after %.1f s\n", c == CalState::kGood ? "good" : c == CalState::kDark ? "too dark" : c == CalState::kBright ? "too bright" : "none", ms / 1000.0);
     }
     std::printf("Measuring for %d seconds (profile %s, model %d, tracker %d):\n", secs, ToUtf8(g.profile).c_str(),
                 g.s.model, g.s.tracker);

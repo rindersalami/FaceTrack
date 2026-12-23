@@ -93,19 +93,18 @@ bool Settings::Load(const std::wstring& f) {
     model = GetInt(L"Kamera", L"Modell", model, f);
     tracker = GetInt(L"Kamera", L"Tracker", model == 4 ? 1 : tracker, f);
     if (model < 0 || model > 3) model = 1;  // früher war 4 das Neuralnet
-    if (tracker < 0 || tracker > 3) tracker = 0;
+    if (tracker < 0 || tracker > 2) tracker = 0;  // 3 war früher Face + Neuralnet
     pointModel = GetInt(L"Kamera", L"PunktModell", pointModel, f) == 1 ? 1 : 0;
-    pointThreshold = GetInt(L"Kamera", L"PunktSchwelle", pointThreshold, f);
+    pointThreshold = GetInt(L"Kamera", L"IrSchwelle", pointThreshold, f);
+    pointMin = Clamp(GetFloat(L"Kamera", L"IrMinRadius", pointMin, f), 0.5f, 20.0f);
+    pointMax = Clamp(GetFloat(L"Kamera", L"IrMaxRadius", pointMax, f), 1.0f, 100.0f);
     fov = GetFloat(L"Kamera", L"Bildwinkel", fov, f);
     camWidth = GetInt(L"Kamera", L"Breite", camWidth, f);
     camHeight = GetInt(L"Kamera", L"Hoehe", camHeight, f);
     camFps = GetInt(L"Kamera", L"Bildrate", camFps, f);
-    smoothRot = GetInt(L"Glaettung", L"DrehungGlaettung", smoothRot, f);
-    smoothPos = GetInt(L"Glaettung", L"PositionGlaettung", smoothPos, f);
-    filterMode = GetInt(L"Glaettung", L"FilterWahl", filterMode, f);
-    if (filterMode < 0 || filterMode > 2) filterMode = 2;
-    // Ältere Datei ohne Accela: Easy war dort die Vorgabe, jetzt ist es Accela. Custom war gewählt und bleibt.
-    if (filterMode == 0 && GetStr(L"Glaettung", L"AccelaRotSmoothing", f).empty()) filterMode = 2;
+    const int smoothRot = GetInt(L"Glaettung", L"DrehungGlaettung", 50, f);  // aus alten Dateien
+    const int smoothPos = GetInt(L"Glaettung", L"PositionGlaettung", 50, f);
+    filterMode = GetInt(L"Glaettung", L"FilterWahl", filterMode, f) == 1 ? 1 : 2;  // 0 war früher Easy
     accela.smoothRot = Clamp(GetFloat(L"Glaettung", L"AccelaRotSmoothing", accela.smoothRot, f), 0.05f, 2.5f);
     accela.deadRot = Clamp(GetFloat(L"Glaettung", L"AccelaRotDeadzone", accela.deadRot, f), 0.0f, 0.2f);
     accela.smoothPos = Clamp(GetFloat(L"Glaettung", L"AccelaPosSmoothing", accela.smoothPos, f), 0.05f, 1.5f);
@@ -182,13 +181,13 @@ bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Kamera", L"Modell", model, f);
     PutInt(L"Kamera", L"Tracker", tracker, f);
     PutInt(L"Kamera", L"PunktModell", pointModel, f);
-    PutInt(L"Kamera", L"PunktSchwelle", pointThreshold, f);
+    PutInt(L"Kamera", L"IrSchwelle", pointThreshold, f);
+    PutFloat(L"Kamera", L"IrMinRadius", pointMin, f);
+    PutFloat(L"Kamera", L"IrMaxRadius", pointMax, f);
     PutFloat(L"Kamera", L"Bildwinkel", fov, f);
     PutInt(L"Kamera", L"Breite", camWidth, f);
     PutInt(L"Kamera", L"Hoehe", camHeight, f);
     PutInt(L"Kamera", L"Bildrate", camFps, f);
-    PutInt(L"Glaettung", L"DrehungGlaettung", smoothRot, f);
-    PutInt(L"Glaettung", L"PositionGlaettung", smoothPos, f);
     PutInt(L"Glaettung", L"FilterWahl", filterMode, f);
     PutFloat(L"Glaettung", L"AccelaRotSmoothing", accela.smoothRot, f);
     PutFloat(L"Glaettung", L"AccelaRotDeadzone", accela.deadRot, f);
@@ -256,16 +255,6 @@ double SmoothToMinCutoff(int smooth, bool rotation) {
 double FilterBeta(int react, bool rotation) {
     const double r = (react < 0 ? 0 : (react > 100 ? 100 : react)) / 100.0;
     return (rotation ? 0.055 : 0.083) * std::pow(2.0, (r - 0.5) * 4.0);
-}
-
-Settings::Custom Settings::ActiveFilter() const {
-    if (filterMode == 1) return custom;
-    Custom c;
-    if (filterMode == 2) return c;  // Accela: nur der Vorfilter der Gesichtspunkte nutzt davon etwas
-    c.smoothRot = smoothRot;
-    c.smoothPos = smoothPos;
-    c.steady = smoothRot;
-    return c;
 }
 
 // Ruhe 0..100 -> Größe der weichen Totzone beim Stillhalten

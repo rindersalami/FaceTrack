@@ -167,8 +167,8 @@ double PoseEstimator::Residuals(const double R[9], const double t[3], double* r)
         const double Y = R[3] * p[0] + R[4] * p[1] + R[5] * p[2] + t[1];
         double Z = R[6] * p[0] + R[7] * p[1] + R[8] * p[2] + t[2];
         if (Z < 1e-3) Z = 1e-3;
-        const double ru = (fx_ * X / Z + cx_ - img_[i][0]) * w_[i];
-        const double rv = (fx_ * Y / Z + cy_ - img_[i][1]) * w_[i];
+        const double ru = fx_ * X / Z + cx_ - img_[i][0];
+        const double rv = fx_ * Y / Z + cy_ - img_[i][1];
         if (r) {
             r[2 * i] = ru;
             r[2 * i + 1] = rv;
@@ -178,70 +178,19 @@ double PoseEstimator::Residuals(const double R[9], const double t[3], double* r)
     return sum;
 }
 
-void PoseEstimator::LearnShape(const std::array<Landmark, 66>& lm, const double R[9], const double t[3],
-                               double yawDeg, double pitchDeg, double rollDeg) {
-    // Nur ziemlich frontal und ruhig lernen: dann ist die Abweichung im Bild vor allem Gesichtsform.
-    if (std::fabs(yawDeg) > 10 || std::fabs(pitchDeg) > 12 || std::fabs(rollDeg) > 10) return;
-    constexpr int kFrames = 24;
-    for (int k = 0; k < n_; ++k) {
-        const int i = idx_[k];
-        const double* p = obj_[k];
-        // Punkt in Kamerakoordinaten, dann den Bildpunkt auf gleicher Tiefe zurückprojizieren
-        const double X = R[0] * p[0] + R[1] * p[1] + R[2] * p[2] + t[0];
-        const double Y = R[3] * p[0] + R[4] * p[1] + R[5] * p[2] + t[1];
-        const double Z = R[6] * p[0] + R[7] * p[1] + R[8] * p[2] + t[2];
-        const double dx = (lm[i].x - cx_) * Z / fx_ - X, dy = (lm[i].y - cy_) * Z / fx_ - Y;
-        // zurück ins Kopfsystem (R transponiert), nur x/y
-        adjSum_[i][0] += R[0] * dx + R[3] * dy;
-        adjSum_[i][1] += R[1] * dx + R[4] * dy;
-    }
-    if (++adjFrames_ < kFrames) return;
-    for (int k = 0; k < n_; ++k) {
-        const int i = idx_[k];
-        for (int c = 0; c < 2; ++c) {
-            double v = adj_[i][c] + 0.8 * adjSum_[i][c] / kFrames;
-            v = v < -0.06 ? -0.06 : (v > 0.06 ? 0.06 : v);  // höchstens ~7 % der Gesichtsbreite
-            adj_[i][c] = v;
-        }
-    }
-    shapeDone_ = true;
-}
-
 bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) {
     out = HeadPose{};
     n_ = 0;
-    double wSum = 0;
+    // wie AITrack: feste Auswahl von 18 Punkten, alle zählen gleich
     for (int k = 0; k < kNumPosePts; ++k) {
         const int i = kPosePts[k];
-        obj_[n_][0] = -kFace3d[i][0] + adj_[i][0];  // gespiegelt, siehe kR0; plus gelernte Form
-        obj_[n_][1] = kFace3d[i][1] + adj_[i][1];
+        obj_[n_][0] = -kFace3d[i][0];  // gespiegelt, siehe kR0
+        obj_[n_][1] = kFace3d[i][1];
         obj_[n_][2] = kFace3d[i][2];
-        idx_[n_] = i;
         img_[n_][0] = lm[i].x;
         img_[n_][1] = lm[i].y;
-        double w = lm[i].conf > 0.05f ? lm[i].conf : 0.05f;
-        // Kinn bewegt sich beim Reden und Mundöffnen mit: nur schwach zählen,
-        // sonst nickt der Blick beim Sprechen (Funk!) mit.
-        if (i == 8) w *= 0.2;
-        // Kieferpunkte auf der abgewandten Seite sind beim Drehen verdeckt und nur geraten:
-        // je weiter der Kopf weg dreht, desto weniger zählen sie (Richtung aus dem letzten Bild).
-        if (have_ && (i <= 2 || (i >= 14 && i <= 16))) {
-            const double side = obj_[n_][0] > 0 ? 1.0 : -1.0;
-            const double nz = R_[6] * side;  // z-Anteil der nach außen zeigenden Richtung (Kamera: z weg)
-            double vis = 1.0 - 3.0 * nz;     // nz > 0: zeigt von der Kamera weg
-            if (vis > 1.0) vis = 1.0;
-            if (vis < 0.03) vis = 0.03;
-            w *= vis;
-        }
-        w_[n_] = w;
-        wSum += w_[n_];
         ++n_;
     }
-    if (wSum <= 0) return false;
-    double prevR[9];
-    const bool hadPrev = have_;
-    std::memcpy(prevR, R_, sizeof(prevR));
-
     if (!have_) {
         // Startwert: frontal, Abstand aus der Breite Kiefer links-rechts (Punkte 0 und 16)
         std::memcpy(R_, kR0, sizeof(R_));
@@ -321,28 +270,6 @@ bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) 
         have_ = false;
         return false;
     }
-    // Ausreißer: Punkte passen schlecht zusammen oder der Kopf "springt" in einem Bild
-    // unmöglich weit. Dann dieses Bild verwerfen und die alte Pose behalten.
-    // Bleibt es mehrere Bilder so, wird die neue Pose doch übernommen.
-    {
-        const double rms = std::sqrt(err / (wSum > 0 ? wSum : 1));
-        double jumpDeg = 0;
-        if (hadPrev) {
-            double Pt[9], D[9];
-            Transpose(prevR, Pt);
-            MatMul(R, Pt, D);
-            double c = (D[0] + D[4] + D[8] - 1.0) * 0.5;
-            c = c < -1 ? -1 : (c > 1 ? 1 : c);
-            jumpDeg = std::acos(c) * 180.0 / kPi;
-        }
-        const double faceW = fx_ * 0.91 / t[2];  // Gesichtsbreite in Pixeln
-        const bool bad = rms > 0.06 * faceW + 3.0 || jumpDeg > 25.0;
-        if (bad && hadPrev && rejects_ < 3) {
-            ++rejects_;
-            return false;
-        }
-    }
-    rejects_ = 0;
     std::memcpy(R_, R, sizeof(R_));
     std::memcpy(t_, t, sizeof(t_));
     have_ = true;
@@ -357,8 +284,6 @@ bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) 
     const double yaw = std::atan2(Rrel[2], Rrel[8]);
     const double roll = std::atan2(Rrel[3], Rrel[4]);
 
-    if (!shapeDone_) LearnShape(lm, R, t, yaw * 180.0 / kPi, pitch * 180.0 / kPi, roll * 180.0 / kPi);
-
     out.valid = true;
     out.yaw = static_cast<float>(yaw * 180.0 / kPi);
     out.pitch = static_cast<float>(pitch * 180.0 / kPi);
@@ -366,7 +291,7 @@ bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) 
     out.x = static_cast<float>(t[0] * kCmPerUnit);
     out.y = static_cast<float>(t[1] * kCmPerUnit);
     out.z = static_cast<float>(t[2] * kCmPerUnit);
-    out.rmsPx = static_cast<float>(std::sqrt(err / (wSum > 0 ? wSum : 1)));
+    out.rmsPx = static_cast<float>(std::sqrt(err / n_));
     AddNeck(Rrel, 6.0, 10.0, out);  // Nasenspitze -> Nacken: ~6 cm tiefer, ~10 cm weiter hinten
     return true;
 }

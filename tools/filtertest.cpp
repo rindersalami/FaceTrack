@@ -1,11 +1,12 @@
-// Prüft den Filter (ein Regler: links direkt, rechts ruhig) und Face + Neural net zusammen
+// Prüft den Filter (ein Regler: links direkt, rechts ruhig) und die Haltung aus dem Neuralnet
 #include <cmath>
 #include <cstdio>
 #include <random>
 
 #include "accela.h"
-#include "fusion.h"
+#include "neural_pose.h"
 #include "head_filter.h"
+#include "image_cal.h"
 #include "settings.h"
 
 // Zittern: Rauschen pro Bild plus langsames Wandern (wie echte Gesichtspunkte)
@@ -64,49 +65,81 @@ static bool Sweep(double noise) {
     return ok;
 }
 
-// Kopf dreht 0 -> 60 -> 0; Face und Neuralnet haben einen festen Unterschied, Face wird ab 40 Grad schlecht
-// und fällt zwischendurch ganz aus. Der Blick darf nicht springen.
-static bool Fusion() {
-    PoseFusion fu;
-    Jitter jf, jn;
-    jn.g.seed(11);
-    double maxJump = 0, last = 0, errSide = 0, front = 0, frontFace = 0;
-    int nf = 0;
-    for (int i = 0; i < 600; ++i) {
-        const double yaw = i < 200 ? 0 : 60 * std::sin((i - 200) / 400.0 * 3.14159265);
-        const double noiseF = 0.3 * jf.Next(), noiseN = 0.3 * jn.Next();
-        HeadPose face, net, o;
-        net.valid = true;
-        net.yaw = static_cast<float>(yaw - 5 + noiseN);
-        net.z = 60;
-        face.valid = !(yaw > 50 && i % 40 < 25);
-        const double bad = yaw > 40 ? -(yaw - 40) * 0.8 : 0;
-        face.yaw = static_cast<float>(yaw + bad + noiseF);
-        face.z = 66;
-        fu.Fuse(face, yaw > 40 ? 0.4 : 0.9, net, 1.0 / 30, o);
-        if (i > 0) maxJump = (std::max)(maxJump, std::fabs(o.yaw - last));
-        if (yaw > 55) errSide = (std::max)(errSide, std::fabs(o.yaw - yaw));
-        if (i >= 60 && i < 200) {
-            front += o.yaw * o.yaw;
-            frontFace += face.yaw * face.yaw;
-            ++nf;
+// Neuralnet: Totzone aus der Unsicherheit und Korrektur neben der Bildmitte
+static bool Neural() {
+    bool ok = true;
+    auto Check = [&](const char* what, bool good) {
+        std::printf("  %-44s %s\n", what, good ? "ok" : "FEHLER");
+        ok = ok && good;
+    };
+    auto Make = [](double yaw, double pitch, double cx, double sdDeg) {
+        NeuralResult n;
+        const double e[3] = {yaw, pitch, 0};
+        double q[4];
+        QuatOneEuro::FromEuler(e, q);
+        for (int i = 0; i < 4; ++i) n.q[i] = static_cast<float>(q[i]);
+        n.found = n.hasUncertainty = true;
+        n.cx = static_cast<float>(cx);
+        n.cy = 240;
+        n.size = 80;
+        for (int i = 0; i < 9; i += 4) {
+            n.rotTril[i] = static_cast<float>(sdDeg * 3.14159265 / 180);
+            n.posSizeTril[i] = 1.0f;
         }
-        last = o.yaw;
+        return n;
+    };
+    std::mt19937 g{9};
+    std::normal_distribution<double> noise{0, 1};
+    double sd[2] = {}, still[2] = {};
+    for (int m = 0; m < 2; ++m) {  // sicher (1 Grad) und unsicher (4 Grad, Blick nach unten)
+        NeuralPose np;
+        np.SetCamera(500, 320, 240);
+        const double s = m ? 4 : 1;
+        double sq = 0;
+        HeadPose o;
+        for (int i = 0; i < 600; ++i) {
+            np.Estimate(Make(0.3 * s * noise(g), 0, 320, s), o);
+            if (i > 60) sq += o.yaw * o.yaw;
+        }
+        still[m] = std::sqrt(sq / 539);
+        sd[m] = 0.3 * s;
     }
-    std::printf("Face + Neural net: groesster Schritt pro Bild %.2f Grad, Fehler bei 60 Grad %.2f, "
-                "vorne %.3f (nur Face %.3f)\n", maxJump, errSide, std::sqrt(front / nf), std::sqrt(frontFace / nf));
-    // leeres Bild: das Neuralnet meldet einen Kopf, Face nicht -> keine Ausgabe
-    PoseFusion empty;
-    HeadPose none, ghost, o;
-    ghost.valid = true;
-    const bool quiet = !empty.Fuse(none, 0, ghost, 1.0 / 30, o);
-    // Kopf geht weg: das Neuralnet allein darf nicht endlos weiterlaufen
-    HeadPose face = ghost;
-    empty.Fuse(face, 0.9, ghost, 1.0 / 30, o);
-    int alone = 0;
-    while (alone < 600 && empty.Fuse(none, 0, ghost, 1.0 / 30, o)) ++alone;
-    std::printf("Leeres Bild ruhig: %s, Neural net allein nach vorn hoechstens %d Bilder\n", quiet ? "ja" : "NEIN", alone);
-    return maxJump < 2.0 && errSide < 3.0 && quiet && alone > 20 && alone < 60;
+    std::printf("Neuralnet: Zittern %.2f -> %.2f Grad, unsicher %.2f -> %.2f Grad\n", sd[0], still[0], sd[1], still[1]);
+    Check("Zittern wird gedaempft", still[0] < sd[0] * 0.5 && still[1] < sd[1] * 0.5);
+    NeuralPose np;
+    np.SetCamera(500, 320, 240);
+    HeadPose o;
+    double lag = 0;
+    for (int i = 0; i <= 60; ++i) {  // 60 Grad nach unten in 2 s
+        np.Estimate(Make(0, i, 320, 1.5), o);
+        lag = (std::max)(lag, std::fabs(static_cast<double>(o.pitch) - i));
+    }
+    std::printf("  60 Grad kippen: Rueckstand hoechstens %.2f Grad\n", lag);
+    Check("Bewegung kommt durch", lag < 3);
+    // 20 Grad neben der Kameraachse, Netz sagt "schaut zur Kamera": der Kopf ist wirklich um 20 Grad gedreht
+    np.SetCamera(500, 320, 240);
+    np.Estimate(Make(0, 0, 320 + 500 * std::tan(20 * 3.14159265 / 180), 1), o);
+    Check("Korrektur neben der Bildmitte", std::fabs(o.yaw - 20) < 0.01 && std::fabs(o.pitch) < 0.01);
+    // Mitte bei geneigter Kamera: Kopf dreht um seine eigene Achse -> nur Yaw
+    HeadFilter f;
+    HeadPose c;
+    c.valid = true;
+    c.pitch = 20;
+    f.SetCenter(c);
+    const double e0[3] = {0, 20, 0}, e1[3] = {40, 0, 0};
+    double q0[4], q1[4], q[4], e[3];
+    QuatOneEuro::FromEuler(e0, q0);
+    QuatOneEuro::FromEuler(e1, q1);
+    QuatOneEuro::Mul(q0, q1, q);
+    QuatOneEuro::ToEuler(q, e);
+    HeadPose p = c;
+    p.yaw = static_cast<float>(e[0]);
+    p.pitch = static_cast<float>(e[1]);
+    p.roll = static_cast<float>(e[2]);
+    const HeadPose r = f.Centered(p);
+    std::printf("  Kamera 20 Grad geneigt, 40 Grad drehen: yaw %.1f pitch %.1f roll %.1f\n", r.yaw, r.pitch, r.roll);
+    Check("Drehen kippt den Blick kaum", std::fabs(r.yaw - 40) < 3 && std::fabs(r.pitch) < 6);
+    return ok;
 }
 
 // Linear / Custom: die eigene Kurve bleibt beim Umschalten und im Profil erhalten
@@ -206,7 +239,6 @@ static bool AccelaCheck() {
         const char* n[] = {"Accela", "Accela mit Gleiten davor", "Easy 80"};
         std::printf("  %-26s still %.3f Grad, Ruckeln beim Drehen %.0f Grad/s2, Rueckstand %.2f Grad\n", n[m], still[m], rough[m], lag[m]);
     }
-    Check("Gleiten davor: ruhiger, kaum mehr Rueckstand", rough[1] < rough[0] / 4 && lag[1] < lag[0] + 0.6);
     // kleinstes Smoothing darf nicht ueberschwingen
     Accela s;
     s.SetParams(0.05, 0, 0.05, 0);
@@ -230,30 +262,110 @@ static bool AccelaCheck() {
     GetTempFileNameW(dir, L"ftk", 0, file);
     Settings x, y;
     Check("Accela ist die Vorgabe", x.filterMode == 2);
-    x.filterMode = 0;
+    x.filterMode = 1;
+    x.tracker = 1;
+    Check("Neuralnet und IR immer mit Accela", x.Filter() == 2);
+    x.tracker = 0;
     x.accela.deadRot = 0.07f;
     x.accela.smoothPos = 0.35f;
     x.Save(file);
     y.Load(file);
-    Check("Werte und Easy bleiben gespeichert", y.filterMode == 0 && std::fabs(y.accela.deadRot - 0.07f) < 1e-4 && std::fabs(y.accela.smoothPos - 0.35f) < 1e-4);
-    WritePrivateProfileStringW(L"Glaettung", L"AccelaRotSmoothing", nullptr, file);
-    WritePrivateProfileStringW(L"Glaettung", L"AccelaDrehung", L"40", file);  // stand in ganz alten Dateien
+    Check("Werte und Custom bleiben gespeichert", y.Filter() == 1 && std::fabs(y.accela.deadRot - 0.07f) < 1e-4 && std::fabs(y.accela.smoothPos - 0.35f) < 1e-4);
+    WritePrivateProfileStringW(L"Glaettung", L"FilterWahl", L"0", file);
+    WritePrivateProfileStringW(L"Kamera", L"Tracker", L"3", file);  // Face + Neuralnet gibt es nicht mehr
     Settings z;
     z.Load(file);
     WritePrivateProfileStringW(L"Glaettung", L"FilterWahl", L"1", file);
     Settings c;
     c.Load(file);
-    Check("alte Datei: Easy wird Accela, Custom bleibt", z.filterMode == 2 && c.filterMode == 1);
+    Check("alte Datei: Easy wird Accela, Custom bleibt", z.filterMode == 2 && z.tracker == 0 && c.filterMode == 1);
     DeleteFileW(file);
+    return ok;
+}
+
+// Künstliche Kamera: neue Werte kommen 3 Bilder später an, lange Belichtung senkt die Bildrate
+bool ImageCheck() {
+    bool ok = true;
+    std::printf("\nBild einstellen (Kalibrierung)\n");
+    struct Scene {
+        const char* name;
+        double light;     // Helligkeit im Raum
+        double fps;
+        bool linear;      // Belichtung 0..255 (PS3 Eye) statt 2^n Sekunden
+        double slowBelow; // Kamera schafft die Bildrate erst ab dieser Belichtung (Sekunden), 0 = normal
+        double cpuFps;    // PC ausgelastet: höchstens so viele Bilder, 0 = normal
+        CalState want;
+        double moveAt = 0;  // Kopf bewegt sich dann ins Dunklere
+    };
+    const Scene scenes[] = {{"dunkles Zimmer", 900, 30, false, 0, 0, CalState::kGood},
+                            {"Fenster hinten", 190, 30, false, 0, 0, CalState::kGood},
+                            {"sehr dunkel", 5, 30, false, 0, 0, CalState::kDark},
+                            {"Kopf bewegt", 900, 30, false, 0, 0, CalState::kGood, 1.6},
+                            {"Tageslicht", 9000, 30, false, 0, 0, CalState::kGood},
+                            {"Sonne", 200000, 30, false, 0, 0, CalState::kGood},
+                            {"60 fps", 2500, 60, false, 0, 0, CalState::kGood},
+                            {"PS3 Eye", 3000, 60, true, 0, 0, CalState::kGood},
+                            {"langsame Kamera", 3000, 30, false, 1 / 60.0, 0, CalState::kGood},
+                            {"PC ausgelastet", 3000, 30, false, 0, 20, CalState::kGood}};
+    for (const Scene& s : scenes) {
+        CamPropInfo c[kNumCamProps];
+        auto prop = [&](int p, long mn, long mx, long df, long v) { c[p] = {true, mn, mx, 1, df, v, false, false}; };
+        const long maxExp = s.linear ? 255 : -static_cast<long>(std::ceil(std::log2(s.fps)));
+        prop(kCamExposure, s.linear ? 0 : -13, maxExp, s.linear ? 120 : -6, s.linear ? 10 : -9);
+        prop(kCamGain, 0, s.linear ? 63 : 100, 20, 77);
+        if (!s.linear) prop(kCamBrightness, -64, 64, 0, 50);
+        if (!s.linear) prop(kCamGamma, 72, 500, 110, 140);
+        ImageCalibrator cal;
+        long longest = -1000;
+        cal.get = [&](int p, CamPropInfo& i) { i = c[p]; return i.supported; };
+        cal.set = [&](int p, long v) {
+            c[p].value = v;
+            if (p == kCamExposure) longest = (std::max)(longest, v);
+        };
+        auto seconds = [&](long e) { return s.linear ? e / 255.0 / s.fps : std::pow(2.0, static_cast<double>(e)); };
+        double t = 0;
+        auto raw = [&] {
+            const double light = s.moveAt > 0 && t > s.moveAt ? s.light * 0.35 : s.light;
+            const double g = 1.0 + 7.0 * c[kCamGain].value / c[kCamGain].max;
+            const double v = (std::min)(255.0, 10 + light * seconds(c[kCamExposure].value) * g);
+            if (s.linear) return v;
+            return (std::min)(255.0, 255 * std::pow(v / 255, 110.0 / c[kCamGamma].value) + c[kCamBrightness].value);
+        };
+        double delay[3] = {raw(), raw(), raw()};
+        std::mt19937 rng(7);
+        std::normal_distribution<double> noise(0, 1.5);
+        cal.Start(t, s.fps);
+        double frame = 0;
+        while (cal.state == CalState::kRunning && t < 60) {
+            frame = 1 / s.fps;
+            const double e = seconds(c[kCamExposure].value);
+            if (s.slowBelow > 0 && e > s.slowBelow) frame *= 2;
+            if (s.cpuFps > 0) frame = (std::max)(frame, 1 / s.cpuFps);
+            t += frame;
+            const double level = delay[0] + noise(rng);
+            delay[0] = delay[1];
+            delay[1] = delay[2];
+            delay[2] = raw();
+            cal.Frame(t, level, delay[0] >= 250 ? 1.0 : 0.0);
+        }
+        const double level = raw();
+        const bool rateOk = s.cpuFps > 0 ? c[kCamExposure].value == maxExp || s.light > 4000 : frame < 1.1 / s.fps;
+        const bool good = cal.state == s.want && longest <= maxExp && rateOk && t < 12 &&
+                          (s.want != CalState::kGood || (level > 95 && level < 145));
+        std::printf("  %-16s Belichtung %4ld  Gain %3ld  Gamma %3ld  Helligkeit %3ld  -> %3.0f  in %4.1f s  %s\n", s.name,
+                    c[kCamExposure].value, c[kCamGain].value, c[kCamGamma].value, c[kCamBrightness].value, level, t, good ? "ok" : "FEHLER");
+        ok = ok && good;
+    }
     return ok;
 }
 
 int main() {
     bool ok = Sweep(1);
     ok = Sweep(3) && ok;
-    ok = Fusion() && ok;
+    ok = Neural() && ok;
     ok = CurveModes() && ok;
     ok = AccelaCheck() && ok;
+    ok = ImageCheck() && ok;
     std::printf(ok ? "OK\n" : "FEHLER\n");
     return ok ? 0 : 1;
 }

@@ -1,11 +1,17 @@
 ﻿# Third-party notices
 
-## opentrack neuralnet tracker (optional model 4)
+## opentrack neuralnet tracker
 
 `src/neural_tracker.cpp` runs the networks of opentrack's neuralnet tracker by Michael Welter
 (https://github.com/opentrack/opentrack, https://github.com/opentrack/neuralnet-tracker-traincode,
-ISC License for the code). The pre- and post-processing follows opentrack's `tracker-neuralnet`.
+ISC License for the code). The pre- and post-processing, including `src/neural_pose.h`, follows opentrack's
+`tracker-neuralnet`.
 The model files themselves are not distributed with FaceTrack.
+
+## IR point tracker
+
+`src/point_tracker.cpp` follows opentrack's point tracker (`tracker-pt`, https://github.com/opentrack/opentrack,
+ISC License) by Patrick Ruoff and Stanislaw Halik.
 
 ## Accela filter
 

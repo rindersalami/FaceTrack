@@ -23,6 +23,9 @@ struct NeuralResult {
     float cx = 0, cy = 0;                      // Kopfmitte im Bild (Pixel)
     float size = 0;                            // halbe Kopfhöhe in Pixeln
     float q[4] = {1, 0, 0, 0};                 // Drehung (w, x, y, z), Kamera-Achsen: x rechts, y unten, z weg
+    bool hasUncertainty = false;               // Streuung vorhanden? (untere Dreiecksmatrizen)
+    float posSizeTril[9] = {};                 // Mitte x, y und Größe (Pixel)
+    float rotTril[9] = {};                     // Drehung (Radiant)
     float conf = 1;                            // 0..1 aus der Unsicherheit des Netzes (falls vorhanden)
 };
 
@@ -31,13 +34,10 @@ public:
     NeuralTracker();
     ~NeuralTracker();
 
-    // smallModel: das kleine Pose-Modell nehmen, wenn es da ist (für Face + Neural net)
+    // smallModel: das kleine Pose-Modell nehmen, wenn es da ist (Vorgabe bei opentrack)
     bool Init(const std::wstring& dir, int threads, bool smallModel, std::string& error);
     NeuralResult Process(const Frame& frame);
-    void Reset() {
-        haveRoi_ = haveLocRoi_ = false;
-        misses_ = 0;
-    }
+    void Reset() { haveRoi_ = haveLocRoi_ = false; }
     bool Ready() const { return impl_ != nullptr; }
 
     std::string modelInfo;  // Ein- und Ausgaben, Version
@@ -58,6 +58,5 @@ private:
 
     Rect roi_, locRoi_;
     bool haveRoi_ = false, haveLocRoi_ = false;
-    int misses_ = 0;  // Bilder in Folge, in denen der Kopffinder unsicher war
     std::vector<float> locIn_, poseIn_;
 };

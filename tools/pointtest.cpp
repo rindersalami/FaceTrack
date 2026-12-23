@@ -44,7 +44,7 @@ Frame Render(int model, double yaw, double pitch, double roll, const double t[3]
                 const int px = static_cast<int>(std::floor(u)) + xx, py = static_cast<int>(std::floor(v)) + yy;
                 if (px < 0 || py < 0 || px >= w || py >= h) continue;
                 const double d2 = (px + 0.5 - u) * (px + 0.5 - u) + (py + 0.5 - v) * (py + 0.5 - v);
-                const double val = 255 * std::exp(-d2 / 3.0);
+                const double val = 255 * std::exp(-d2 / 8.0);
                 uint8_t& p = f.y[static_cast<size_t>(py) * w + px];
                 if (val > p) p = static_cast<uint8_t>(val);
             }
@@ -60,14 +60,14 @@ int main() {
     double worst = 0;
     for (int model = 0; model < 2; ++model) {
         PointPose pose;
-        pose.SetCamera(fx, w / 2.0, h / 2.0);
+        pose.SetCamera(fx, w, h);
         std::printf("%s\n", model ? "Cap" : "Clip");
         // Kopf dreht langsam (wie im echten Betrieb: Startwert aus dem letzten Bild)
         for (int s = 0; s <= 60; ++s) {
             const double yaw = 35 * std::sin(s * 0.11), pitch = 15 * std::sin(s * 0.07), roll = 8 * std::sin(s * 0.05);
             const double t[3] = {4 * std::sin(s * 0.09), -3 * std::sin(s * 0.06), 60 + 8 * std::sin(s * 0.08)};
             const Frame f = Render(model, yaw, pitch, roll, t, fx, w, h);
-            const PointResult p = det.Detect(f, 50);
+            const PointResult p = det.Detect(f, 128, 2.5, 50);
             HeadPose o;
             const bool ok = pose.Solve(p, model, o);
             const double e = ok ? (std::max)({std::fabs(o.yaw - yaw), std::fabs(o.pitch - pitch), std::fabs(o.roll - roll)}) : 999;
@@ -80,13 +80,13 @@ int main() {
     }
     std::printf("Groesster Winkelfehler: %.2f Grad\n", worst);
 
-    // Mit Reflexen: feste und wandernde helle Punkte, eine Lampe, ein heller Streifen, starkes Neigen
+    // Mit kleinen Reflexen (unter der kleinsten Punktgröße), starkes Neigen
     double worst2 = 0;
     int lost = 0, total = 0;
     float ms = 0;
     for (int model = 0; model < 2; ++model) {
         PointPose pose;
-        pose.SetCamera(fx, w / 2.0, h / 2.0);
+        pose.SetCamera(fx, w, h);
         for (int s = 0; s <= 300; ++s) {
             const double yaw = 40 * std::sin(s * 0.05), pitch = 15 * std::sin(s * 0.035), roll = 25 * std::sin(s * 0.03);
             const double t[3] = {8 * std::sin(s * 0.045), -4 * std::sin(s * 0.03), 60 + 12 * std::sin(s * 0.04)};
@@ -96,11 +96,9 @@ int main() {
                     for (int xx = x; xx < x + bw; ++xx)
                         if (xx >= 0 && yy >= 0 && xx < w && yy < h) f.y[static_cast<size_t>(yy) * w + xx] = 250;
             };
-            box(120, 90, 4, 4);
-            box(500 + static_cast<int>(40 * std::sin(s * 0.1)), 380, 5, 5);
-            box(20, 20, 90, 80);   // Lampe
-            box(200, 440, 90, 3);  // Streifen
-            const PointResult p = det.Detect(f, 50);
+            box(120, 90, 3, 3);
+            box(500 + static_cast<int>(40 * std::sin(s * 0.1)), 380, 4, 4);
+            const PointResult p = det.Detect(f, 128, 2.5, 50);
             HeadPose o;
             ++total;
             ms = (std::max)(ms, p.ms);

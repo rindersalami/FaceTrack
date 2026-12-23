@@ -5,7 +5,7 @@
 #include <cstdio>
 #include "../src/camera.h"
 #include "../src/neural_tracker.h"
-#include "../src/pose.h"
+#include "../src/neural_pose.h"
 
 int wmain(int argc, wchar_t** argv) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -19,8 +19,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     Camera cam;
     if (!cam.Open(0, 640, 480, 30)) { printf("Kamera: %s\n", cam.Error().c_str()); return 1; }
-    PoseEstimator pe;
-    pe.SetCamera(static_cast<int>(cam.Width()), static_cast<int>(cam.Height()), 65);
+    NeuralPose pe[2];
+    for (auto& e : pe) e.SetCamera(cam.Width() / 2.0 / std::tan(65 * 3.14159265 / 360), cam.Width() / 2.0, cam.Height() / 2.0);
     Frame f; long long ts = 0;
     int found[2] = {}, n = 0, both = 0;
     double ms[2] = {}, conf[2] = {}, diff = 0;
@@ -30,7 +30,7 @@ int wmain(int argc, wchar_t** argv) {
         for (int k = 0; k < 2; ++k) {
             const NeuralResult r = nt[k].Process(f);
             ms[k] += r.ms;
-            if (r.found && pe.FromNeural(r.q, r.cx, r.cy, r.size, p[k])) { ++found[k]; conf[k] += r.conf; }
+            if (pe[k].Estimate(r, p[k])) { ++found[k]; conf[k] += r.conf; }
         }
         ++n;
         if (p[0].valid && p[1].valid) { ++both; diff += std::fabs(p[0].yaw - p[1].yaw); }

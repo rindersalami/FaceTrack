@@ -81,7 +81,7 @@ struct NeuralTracker::Impl {
     int poseW = 129, poseH = 129;
     int64_t version = 1;
     // Index der bekannten Ausgänge in poseOut (-1 = fehlt)
-    int iPosSize = -1, iQuat = -1, iBox = -1, iRotStd = -1, iRotTril = -1;
+    int iPosSize = -1, iQuat = -1, iBox = -1, iRotStd = -1, iRotTril = -1, iPosStd = -1, iPosTril = -1;
     Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 };
 
@@ -163,6 +163,8 @@ bool NeuralTracker::Init(const std::wstring& dir, int threads, bool smallModel, 
             else if (n == "box") im->iBox = k;
             else if (n == "rotaxis_std") im->iRotStd = k;
             else if (n == "rotaxis_scales_tril") im->iRotTril = k;
+            else if (n == "pos_size_std" || n == "pos_size_scales") im->iPosStd = k;
+            else if (n == "pos_size_scales_tril") im->iPosTril = k;
             else continue;
             im->poseOut.push_back(n);
         }
@@ -207,7 +209,7 @@ bool NeuralTracker::Localize(const Frame& f, Rect& r, float& p) {
 bool NeuralTracker::Pose(const Frame& f, const Rect& roi, NeuralResult& o, Rect& next) {
     Impl& im = *impl_;
     const float patch = (std::max)(roi.w, roi.h);
-    if (patch < 8) return false;
+    if (patch < 2) return false;
     float pcx = roi.x + 0.5f * roi.w, pcy = roi.y + 0.5f * roi.h;
     pcx = (std::min)((std::max)(pcx, 0.0f), static_cast<float>(f.width));
     pcy = (std::min)((std::max)(pcy, 0.0f), static_cast<float>(f.height));
@@ -279,7 +281,16 @@ bool NeuralTracker::Pose(const Frame& f, const Rect& roi, NeuralResult& o, Rect&
         const float deg = sd * 57.2958f;
         o.conf = (std::min)(1.0f, (std::max)(0.0f, 1.0f - (deg - 2.0f) / 8.0f));
     }
-    return o.size > 2;
+    // Streuung für die Totzone (NeuralPose)
+    const int rotOut = im.iRotTril >= 0 ? im.iRotTril : im.iRotStd;
+    if (rotOut >= 0 && (im.iPosTril >= 0 || im.iPosStd >= 0) &&
+        res[rotOut].GetTensorTypeAndShapeInfo().GetElementCount() == 9) {
+        std::copy_n(res[rotOut].GetTensorData<float>(), 9, o.rotTril);
+        const float* s = res[im.iPosTril >= 0 ? im.iPosTril : im.iPosStd].GetTensorData<float>();
+        for (int i = 0; i < 9; ++i) o.posSizeTril[i] = half * (im.iPosTril >= 0 ? s[i] : i % 4 == 0 ? s[i / 4] : 0.0f);
+        o.hasUncertainty = true;
+    }
+    return true;
 }
 
 NeuralResult NeuralTracker::Process(const Frame& f) {
@@ -295,7 +306,6 @@ NeuralResult NeuralTracker::Process(const Frame& f) {
             Localize(f, rc, p);
             r.localizerRan = true;
             if (p > 0.5f) {
-                misses_ = 0;
                 if (haveRoi_ && IoU(rc.x, rc.y, rc.w, rc.h, roi_.x, roi_.y, roi_.w, roi_.h) >= 0.25f) {
                     locRoi_ = rc;
                 } else {
@@ -303,8 +313,9 @@ NeuralResult NeuralTracker::Process(const Frame& f) {
                     haveRoi_ = true;
                 }
                 haveLocRoi_ = true;
-            } else if (haveRoi_ && ++misses_ < 8) {
-                haveLocRoi_ = false;  // unsicher: auf dem alten Rahmen weiter, nächstes Bild neu suchen
+            } else if (haveRoi_) {
+                // Kopffinder unsicher (z. B. Blick nach unten): dem Pose-Netz vertrauen, nächstes Bild neu suchen
+                haveLocRoi_ = false;
             } else {
                 Reset();
                 r.ms = static_cast<float>(NowMs() - t0);
@@ -312,8 +323,9 @@ NeuralResult NeuralTracker::Process(const Frame& f) {
             }
         }
         Rect next;
-        if (Pose(f, roi_, r, next) && next.w > 4 && next.h > 4) {
+        if (Pose(f, roi_, r, next)) {
             roi_ = next;
+            haveRoi_ = next.w > 0 && next.h > 0;
             r.found = true;
         } else {
             Reset();

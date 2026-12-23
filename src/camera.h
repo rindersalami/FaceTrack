@@ -85,6 +85,8 @@ public:
     bool SetControl(int p, long value, bool autoMode);
     // Fester Startwert, wenn nichts eingestellt ist: Belichtung so lang, wie es die Bildrate zulässt
     long StartValue(int p, const CamPropInfo& i) const;
+    // Längste Belichtung, bei der die Kamera noch die volle Bildrate liefert
+    long MaxExposure(const CamPropInfo& i) const;
     // Eigenes Einstellungsfenster des Kameratreibers (alle Regler des Herstellers)
     void ShowDriverDialog(void* ownerHwnd);
 

@@ -59,22 +59,22 @@ struct Settings {
     int device = 0;
     std::wstring deviceName;  // die Nummer allein kann sich beim Anstecken ändern
     int model = 1;    // Gesichtspunkte-Modell 0..3
-    int tracker = 0;  // 0 = Face, 1 = Neural net, 2 = IR points, 3 = Face + Neural net
+    int tracker = 0;  // 0 = Face, 1 = Neuralnet, 2 = IR
     int pointModel = 0;      // 0 = Clip, 1 = Cap
-    int pointThreshold = 60; // 0..100
+    int pointThreshold = 128;            // 0..255, Schwelle wird daraus je Bild bestimmt
+    float pointMin = 2.5f, pointMax = 50;  // erlaubter Radius der Punkte in Pixeln
     float fov = 65;
     int camWidth = 640, camHeight = 480;  // gewünschter Kameramodus
     int camFps = 30;
 
-    // Filter: 2 = Accela (Standard), 0 = Easy (zwei Regler 0..100: links direkt, rechts ruhig), 1 = Custom (alle Regler)
+    // Filter: 2 = Accela (Standard), 1 = Custom (alle Regler, nur für Face Track)
     int filterMode = 2;
+    int Filter() const { return tracker == 0 ? filterMode : 2; }  // der wirklich benutzte Filter
     struct AccelaSettings {
         float smoothRot = 1.5f, deadRot = 0.03f;  // 0.05..2.5 / 0..0.2 Grad
         float smoothPos = 1.0f, deadPos = 0.1f;   // 0.05..1.5 / 0..1 cm
     } accela;
-    int smoothRot = 50;
-    int smoothPos = 50;
-    // Custom. Mit den Vorgaben verhält es sich wie Easy auf 50.
+    // Custom
     struct Custom {
         int smoothRot = 50, reactRot = 50;
         int smoothPos = 50, reactPos = 50;
@@ -83,9 +83,6 @@ struct Settings {
         int centerCalm = 50;  // ruhigere Drehung beim Blick geradeaus
         int predict = 0;      // Vorhersage, 100 = 50 ms
     } custom;
-    // Die Werte, mit denen der Filter wirklich läuft
-    Custom ActiveFilter() const;
-
     // Anzeige
     bool hideCamera = false;
     bool compact = false;      // Einstellungen rechts eingeklappt

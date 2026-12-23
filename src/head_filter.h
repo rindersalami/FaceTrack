@@ -115,6 +115,7 @@ private:
         const double tau = 1.0 / (2.0 * kPi * cutoff);
         return 1.0 / (1.0 + tau / dt);
     }
+public:
     static void Mul(const double a[4], const double b[4], double r[4]) {  // w, x, y, z
         r[0] = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3];
         r[1] = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2];
@@ -139,6 +140,8 @@ private:
         e[1] = std::asin(sp) * 180 / kPi;
         e[2] = std::atan2(R3, R4) * 180 / kPi;
     }
+
+private:
     // Drehung von a nach b als Drehvektor (Grad)
     static void Delta(const double a[4], const double b[4], double v[3]) {
         const double ai[4] = {a[0], -a[1], -a[2], -a[3]};
@@ -242,9 +245,19 @@ public:
     HeadPose Centered(const HeadPose& p) const {
         if (!hasCenter_ || !p.valid) return HeadPose{};  // ohne Mitte gibt es noch keine Ausgabe
         HeadPose c = p;
-        c.yaw = Wrap(p.yaw - center_.yaw);
-        c.pitch = p.pitch - center_.pitch;
-        c.roll = Wrap(p.roll - center_.roll);
+        // Wie opentrack: echte Drehung gegenüber der Mitte statt Winkel abzuziehen. Sonst kippt der Blick
+        // beim Drehen, wenn die Kamera über oder unter dem Gesicht steht.
+        const double e0[3] = {center_.yaw, center_.pitch, 0};
+        const double e1[3] = {p.yaw, p.pitch, Wrap(p.roll - center_.roll)};
+        double q0[4], q1[4], d[4], e[3];
+        QuatOneEuro::FromEuler(e0, q0);
+        QuatOneEuro::FromEuler(e1, q1);
+        for (int i = 1; i < 4; ++i) q0[i] = -q0[i];
+        QuatOneEuro::Mul(q0, q1, d);
+        QuatOneEuro::ToEuler(d, e);
+        c.yaw = static_cast<float>(e[0]);
+        c.pitch = static_cast<float>(e[1]);
+        c.roll = static_cast<float>(e[2]);
         c.x = p.x - center_.x;
         c.y = p.y - center_.y;
         c.z = p.z - center_.z;

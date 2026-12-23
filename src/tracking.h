@@ -12,7 +12,8 @@
 #include "camera.h"
 #include "dcs_output.h"
 #include "face_tracker.h"
-#include "fusion.h"
+#include "neural_pose.h"
+#include "image_cal.h"
 #include "neural_tracker.h"
 #include "point_tracker.h"
 #include "pose.h"
@@ -45,6 +46,8 @@ struct LiveState {
     bool zeroHeld = false;
     Light light = Light::kUnknown;
     int lightLevel = 0;  // mittlere Helligkeit im Gesicht 0..255
+    CalState cal = CalState::kIdle;  // Bild-Kalibrierung: läuft / Ergebnis der letzten
+    int calRuns = 0;                 // zählt fertige Kalibrierungen
     TrackStats stats;
     std::string cameraInfo;
     std::string error;
@@ -58,9 +61,15 @@ public:
     void Stop();
     bool Running() const { return thread_.joinable(); }
     // Bildeinstellungen der laufenden Kamera
-    bool CamGet(int p, CamPropInfo& i) const { return Running() && cam_.GetControl(p, i); }
+    // Die Belichtung reicht nur so weit, wie die Bildrate es zulässt.
+    bool CamGet(int p, CamPropInfo& i) const {
+        if (!Running() || !cam_.GetControl(p, i)) return false;
+        if (p == kCamExposure) i.max = cam_.MaxExposure(i);
+        return true;
+    }
     bool CamSet(int p, long v) { return Running() && cam_.SetControl(p, v, false); }
     long CamStartValue(int p, const CamPropInfo& i) const { return cam_.StartValue(p, i); }
+    void CalibrateImage() { calRequest_ = true; }  // einmal passend einstellen, Ergebnis in LiveState
     void CamDriverDialog(void* owner) {
         if (Running()) cam_.ShowDriverDialog(owner);
     }
@@ -85,9 +94,8 @@ private:
 
     Camera cam_;
     FaceTracker tracker_;
-    NeuralTracker neural_;   // Modell 4: opentrack-Neuralnet (nur wenn lokal vorhanden)
+    NeuralTracker neural_;   // opentrack-Neuralnet (nur wenn lokal vorhanden)
     bool useNeural_ = false;
-    bool useBoth_ = false;    // Face + Neuralnet zusammen
     bool camWasAuto_[kNumCamProps] = {};  // beim Beenden für andere Programme zurückstellen
     bool usePoints_ = false;  // IR-Punkte statt Gesicht
     DcsOutput dcs_;
@@ -103,6 +111,7 @@ private:
     float accelaPose_[kNumAxes] = {}, accelaOut_[kNumAxes] = {};  // zurück zum Anzeigen: gefiltert / nach Kurven
     std::atomic<bool> run_{false};
     std::atomic<bool> centerRequest_{false};
+    std::atomic<bool> calRequest_{false};
     std::atomic<bool> paused_{false};
     std::atomic<bool> zeroHeld_{false};
 

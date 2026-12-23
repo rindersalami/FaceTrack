@@ -21,14 +21,7 @@ class PoseEstimator {
 public:
     // hfovDeg: horizontaler Bildwinkel der Kamera
     void SetCamera(int width, int height, float hfovDeg);
-    void Reset() {  // die gelernte Gesichtsform bleibt erhalten
-        have_ = false;
-        rejects_ = 0;
-    }
-    // Gesichtsform: in den ersten Sekunden frontal lernt der Tracker die Abweichung deines
-    // Gesichts vom Durchschnittsmodell (nur x/y, begrenzt). ShapeReady: fertig oder aufgegeben.
-    bool ShapeReady() const { return shapeDone_; }
-    void SkipShape() { shapeDone_ = true; }
+    void Reset() { have_ = false; }
 
     // Rohe Pose relativ zur Kamera (ohne Zentrierung)
     bool Estimate(const std::array<Landmark, 66>& lm, HeadPose& out);
@@ -45,7 +38,6 @@ private:
 
     double fx_ = 640, cx_ = 320, cy_ = 240;
     bool have_ = false;
-    int rejects_ = 0;  // verworfene Bilder in Folge
     double R_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     double t_[3] = {0, 0, 10};
 
@@ -54,14 +46,7 @@ private:
     int n_ = 0;
     double obj_[kMaxPts][3] = {};
     double img_[kMaxPts][2] = {};
-    double w_[kMaxPts] = {};
-    int idx_[kMaxPts] = {};  // Landmarke zu jedem Punkt
 
-    // gelernte Gesichtsform (Modelleinheiten, im gespiegelten Modell)
-    double adj_[66][2] = {};
-    double adjSum_[66][2] = {};
-    int adjFrames_ = 0;
-    bool shapeDone_ = false;
     // Nacken-Drehpunkt relativ zum Messpunkt, in Kopf-Achsen bei Frontalhaltung (cm: rechts, unten, hinten)
     void AddNeck(const double Rrel[9], double down, double back, HeadPose& out) const {
         const double oy = down, oz = back;
@@ -69,6 +54,4 @@ private:
         out.y += static_cast<float>(Rrel[4] * oy + Rrel[5] * oz);
         out.z += static_cast<float>(Rrel[7] * oy + Rrel[8] * oz);
     }
-    void LearnShape(const std::array<Landmark, 66>& lm, const double R[9], const double t[3], double yawDeg,
-                    double pitchDeg, double rollDeg);
 };

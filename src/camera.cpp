@@ -204,6 +204,12 @@ long Camera::StartValue(int p, const CamPropInfo& i) const {
     return (std::min)(i.max, (std::max)(i.min, v));
 }
 
+long Camera::MaxExposure(const CamPropInfo& i) const {
+    if (i.min < 0) return (std::max)(i.min + 1, StartValue(kCamExposure, i));
+    CamPropInfo own;  // PlayStation Eye: belichtet nie länger als ein Bild
+    return ext_ && ext_->GetControl(kCamExposure, own) ? i.max : (std::min)(i.max, (std::max)(i.min + 1, i.def));
+}
+
 bool Camera::SetControl(int p, long value, bool autoMode) {
     if (ext_ && ext_->SetControl(p, value)) return true;
     IUnknown* const ctl = Controls();

@@ -17,7 +17,7 @@ constexpr float kOutResF = 27.0f;  // wie OpenSeeFace: out_res
 constexpr float kLogitFactor = 16.0f;
 constexpr int kDetRes = 56;        // Heatmap-Auflösung des Gesichtsfinders
 constexpr float kDetThreshold = 0.6f;
-constexpr float kLmThreshold = 0.6f;       // neues Gesicht annehmen
+constexpr float kLmThreshold = 0.42f;      // neues Gesicht annehmen (AITrack prüft hier gar nicht)
 constexpr float kLmKeepThreshold = 0.42f;  // bekanntes Gesicht weiter verfolgen (z. B. beim Drehen)
 
 // ImageNet-Normalisierung wie in OpenSeeFace: (rgb/255 - mean) / std
