@@ -298,7 +298,7 @@ bool ImageCheck() {
         double moveAt = 0;  // Kopf bewegt sich dann ins Dunklere
     };
     const Scene scenes[] = {{"dunkles Zimmer", 900, 30, false, 0, 0, CalState::kGood},
-                            {"Fenster hinten", 190, 30, false, 0, 0, CalState::kGood},
+                            {"Fenster hinten", 190, 30, false, 0, 0, CalState::kDark},
                             {"sehr dunkel", 5, 30, false, 0, 0, CalState::kDark},
                             {"Kopf bewegt", 900, 30, false, 0, 0, CalState::kGood, 1.6},
                             {"Tageslicht", 9000, 30, false, 0, 0, CalState::kGood},
@@ -350,8 +350,9 @@ bool ImageCheck() {
         }
         const double level = raw();
         const bool rateOk = s.cpuFps > 0 ? c[kCamExposure].value == maxExp || s.light > 4000 : frame < 1.1 / s.fps;
-        const bool good = cal.state == s.want && longest <= maxExp && rateOk && t < 12 &&
-                          (s.want != CalState::kGood || (level > 95 && level < 145));
+        const bool plain = s.linear || (c[kCamGamma].value == c[kCamGamma].def && c[kCamBrightness].value == c[kCamBrightness].def);
+        const bool good = cal.state == s.want && plain && longest <= maxExp && rateOk && t < 12 &&
+                          (s.want != CalState::kGood || ((level > 95 || (level > ImageCalibrator::kTooDark && c[kCamGain].value >= c[kCamGain].max - 1)) && level < 145));  // heller geht es ohne Gamma nicht
         std::printf("  %-16s Belichtung %4ld  Gain %3ld  Gamma %3ld  Helligkeit %3ld  -> %3.0f  in %4.1f s  %s\n", s.name,
                     c[kCamExposure].value, c[kCamGain].value, c[kCamGamma].value, c[kCamBrightness].value, level, t, good ? "ok" : "FEHLER");
         ok = ok && good;

@@ -2,8 +2,8 @@
 // Bild einmal passend einstellen (Knopf "Calibrate image"), danach bleiben die Werte fest.
 //
 // Reihenfolge: so lange belichten, wie es die Bildrate zulässt, dann nur so viel Gain wie nötig.
-// Ist es zu hell, wird kürzer belichtet. Reicht der Gain nicht (z. B. Fenster im
-// Rücken), hellt Gamma die dunklen Stellen auf, zuletzt hilft Brightness etwas nach.
+// Ist es zu hell, wird kürzer belichtet. Alles andere bleibt auf dem Standard der Kamera: Gamma und
+// Brightness machen das Bild nur flau und verrauscht.
 // Die Belichtung wird nie länger als die Zeit für ein Bild: sonst liefert die Kamera weniger fps.
 // CamPropInfo::max der Belichtung muss dafür schon auf diese Grenze gesetzt sein.
 
@@ -48,7 +48,7 @@ public:
     CalState state = CalState::kIdle;
 
 private:
-    enum Phase { kRate, kExposure, kGain, kGamma, kBright, kLast };
+    enum Phase { kRate, kExposure, kGain, kLast };
     static constexpr double kSettle = 0.25, kTimeout = 20;
     static constexpr int kSkipFrames = 6, kLevelFrames = 3, kRateFrames = 15;
 
@@ -65,13 +65,10 @@ private:
         }
         hasExp_ = get(kCamExposure, exp_);
         hasGain_ = get(kCamGain, gain_);
-        hasGamma_ = get(kCamGamma, gamma_);
-        hasBri_ = get(kCamBrightness, bri_);
         if (hasGain_) set(kCamGain, gain_.min);
         state = CalState::kRunning;
         started_ = now;
         rateTry_ = 0;
-        base_ = 255;
         phase_ = kRate;
         if (hasExp_) {
             limit_ = exp_.max;
@@ -137,26 +134,21 @@ private:
                 Probe(now);
                 return;
             case kGain:
-            case kGamma:
-            case kBright: {
-                const CamPropInfo& i = Info(phase_);
-                const int p = Prop(phase_);
                 if (level <= kTooBright && std::fabs(level - kTarget) < std::fabs(best_ - kTarget)) {
                     best_ = level;
                     bestVal_ = cur_;
                 }
                 if (level < kTarget) lo_ = cur_;
                 else hi_ = cur_;
-                if (std::fabs(level - kTarget) > kClose && hi_ - lo_ > i.step) {
-                    cur_ = Middle(i, lo_, hi_);
-                    set(p, cur_);
+                if (std::fabs(level - kTarget) > kClose && hi_ - lo_ > gain_.step) {
+                    cur_ = Middle(gain_, lo_, hi_);
+                    set(kCamGain, cur_);
                     Probe(now);
                     return;
                 }
-                set(p, bestVal_);
-                More(now, phase_, best_);
+                set(kCamGain, bestVal_);
+                Last(now, best_);
                 return;
-            }
             case kLast:
                 // Kopf bewegt oder Licht geändert, während gemessen wurde: noch einmal
                 if (std::fabs(level - expected_) > 25 && repeats_ < 2) {
@@ -164,42 +156,22 @@ private:
                     Begin(now, fps_);
                     return;
                 }
-                // Fast schwarz trotz vollem Gain: Gamma hellt dann nur noch Rauschen auf
-                state = level < kTooDark || base_ < 20 ? CalState::kDark : level > 180 ? CalState::kBright : CalState::kGood;
+                state = level < kTooDark ? CalState::kDark : level > 180 ? CalState::kBright : CalState::kGood;
                 return;
         }
     }
 
-    void StartGain(double now, double level) { StartRaise(now, kGain, level); }
-
-    const CamPropInfo& Info(Phase p) const { return p == kGain ? gain_ : p == kGamma ? gamma_ : bri_; }
-    static int Prop(Phase p) { return p == kGain ? kCamGain : p == kGamma ? kCamGamma : kCamBrightness; }
-
-    // Immer noch dunkel: mit dem nächsten Regler weitermachen
-    void More(double now, Phase done, double level) {
-        if (done == kGain) base_ = level;
-        if (level >= kTarget - 25 || done == kBright) Last(now, level);
-        else StartRaise(now, done == kGain ? kGamma : kBright, level);
-    }
-
-    // Gain, Gamma oder Brightness anheben, bis das Ziel erreicht ist. level: jetzt, ohne Anheben
-    void StartRaise(double now, Phase phase, double level) {
-        const CamPropInfo& i = Info(phase);
-        const bool has = phase == kGain ? hasGain_ : phase == kGamma ? hasGamma_ : hasBri_;
-        const long from = phase == kGain ? i.min : Clamp(i, i.def);
-        if (!has || level >= kTarget - kClose || from >= i.max) {
-            More(now, phase, level);
+    // Gain anheben, bis das Ziel erreicht ist. level: jetzt, ohne Gain
+    void StartGain(double now, double level) {
+        if (!hasGain_ || level >= kTarget - kClose) {
+            Last(now, level);
             return;
         }
-        phase_ = phase;
+        phase_ = kGain;
         best_ = level;
-        bestVal_ = from;
-        lo_ = from;
-        hi_ = i.max;
-        // Gamma und Brightness nur bis zur Hälfte des Spielraums, mehr macht das Bild flau
-        if (phase != kGain) hi_ = from + (i.max - from) / 2;
-        cur_ = hi_;  // zuerst das Meiste: reicht das nicht, ist die Suche fertig
-        set(Prop(phase), cur_);
+        lo_ = bestVal_ = gain_.min;
+        cur_ = hi_ = gain_.max;  // zuerst das Meiste: reicht das nicht, ist die Suche fertig
+        set(kCamGain, cur_);
         Probe(now);
     }
 
@@ -209,10 +181,10 @@ private:
         Probe(now);
     }
 
-    double fps_ = 30, started_ = 0, since_ = 0, firstAt_ = 0, sum_ = 0, lastInterval_ = 0, best_ = 0, expected_ = 0, base_ = 255;
+    double fps_ = 30, started_ = 0, since_ = 0, firstAt_ = 0, sum_ = 0, lastInterval_ = 0, best_ = 0, expected_ = 0;
     int n_ = 0, frames_ = 0, rateTry_ = 0, repeats_ = 0;
     long limit_ = 0, tryFrom_ = 0, lo_ = 0, hi_ = 0, cur_ = 0, bestVal_ = 0;
-    bool hasExp_ = false, hasGain_ = false, hasGamma_ = false, hasBri_ = false;
-    CamPropInfo exp_, gain_, gamma_, bri_;
+    bool hasExp_ = false, hasGain_ = false;
+    CamPropInfo exp_, gain_;
     Phase phase_ = kRate;
 };

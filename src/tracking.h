@@ -34,7 +34,7 @@ struct TrackStats {
 };
 
 struct LiveState {
-    std::vector<uint8_t> gray;  // nur wenn angefordert
+    std::vector<uint8_t> gray, uv;  // Bild (NV12), nur wenn angefordert
     uint32_t w = 0, h = 0;
     FaceResult face;
     HeadPose raw;       // relativ zur Kamera
@@ -68,7 +68,11 @@ public:
         return true;
     }
     bool CamSet(int p, long v) { return Running() && cam_.SetControl(p, v, false); }
-    long CamStartValue(int p, const CamPropInfo& i) const { return cam_.StartValue(p, i); }
+    // Alle Regler auf den Standard der Kamera, keine Automatik (IR: kurz belichten)
+    void CamReset() {
+        if (!Running()) return;
+        for (int p = 0; p < kNumCamProps; ++p) ResetControl(p);
+    }
     void CalibrateImage() { calRequest_ = true; }  // einmal passend einstellen, Ergebnis in LiveState
     void CamDriverDialog(void* owner) {
         if (Running()) cam_.ShowDriverDialog(owner);
@@ -90,6 +94,7 @@ public:
 
 private:
     void Loop();
+    void ResetControl(int p);
     void OutputLoop();  // 250 Hz: Accela-Filter oder weiches Gleiten zwischen den Kamerawerten
 
     Camera cam_;

@@ -1,11 +1,9 @@
 #pragma once
-// Gesichtsfinder + 66 Gesichtspunkte mit den OpenSeeFace-Modellen (BSD-2-Clause,
+// Gesichtsfinder (YuNet) + 66 Gesichtspunkte mit den OpenSeeFace-Modellen (BSD-2-Clause,
 // https://github.com/emilianavt/OpenSeeFace), ausgeführt über ONNX Runtime.
 //
-// Ablauf pro Bild:
-//   - Kein Gesicht bekannt: Gesichtsfinder auf dem ganzen (verkleinerten) Bild.
-//   - Gesicht bekannt: nur der Ausschnitt um die Punkte des letzten Bildes geht
-//     an das Punkte-Modell. Der Gesichtsfinder läuft dann gar nicht.
+// Ablauf wie bei AITrack: In jedem Bild sucht der Gesichtsfinder das Gesicht neu, der Ausschnitt geht an das
+// Punkte-Modell. Findet er nichts (z. B. beim Blick nach unten), wandert der letzte Ausschnitt mit der Nase mit.
 
 #include <array>
 #include <memory>
@@ -37,10 +35,9 @@ public:
     FaceTracker();
     ~FaceTracker();
 
-    // modelDir: Ordner mit mnv3_detection_opt.onnx und lm_model<N>_opt.onnx
+    // modelDir: Ordner mit face_detection.onnx und lm_model<N>_opt.onnx
     bool Init(const std::wstring& modelDir, int landmarkModel, int threads, std::string& error);
     FaceResult Process(const Frame& frame);
-    void Reset() { haveFace_ = false; }
 
     std::string modelInfo;  // Ein- und Ausgaben der Modelle, zur Kontrolle
 
@@ -48,12 +45,13 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
-    bool Detect(const Frame& f, float& x, float& y, float& w, float& h, float& ms);
-    bool Landmarks(const Frame& f, float bx, float by, float bw, float bh, float threshold, FaceResult& r);
+    // Letzter gefundener Rahmen und die Nase darin
+    bool tracking_ = false;
+    float boxW_ = 0, boxH_ = 0, boxDx_ = 0, boxDy_ = 0;  // Größe, Lage zur Nase
+    float noseX_ = 0, noseY_ = 0;
 
-    bool haveFace_ = false;
-    float boxX_ = 0, boxY_ = 0, boxW_ = 0, boxH_ = 0;  // Ausschnitt-Rahmen für das nächste Bild
-    float lastCx_ = 0, lastCy_ = 0;                    // Mitte der Punkte im letzten Bild
-    float velX_ = 0, velY_ = 0;                        // Bewegung pro Bild (Vorhersage)
+    bool Detect(const Frame& f, float& x, float& y, float& w, float& h, float& ms);
+    bool Landmarks(const Frame& f, float bx, float by, float bw, float bh, FaceResult& r);
+
     std::vector<float> input_;
 };

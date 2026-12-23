@@ -988,10 +988,33 @@ void ImportOpenTrackProfile() {
 
 // ---------- Vorschau ----------
 
-struct GrayBitmapInfo {
-    BITMAPINFOHEADER hdr;
-    RGBQUAD pal[256];
-};
+// Kamerabild in Farbe zeichnen (NV12 -> BGRA, BT.601)
+void DrawCamera(HDC dc, const LiveState& st, int dx, int dy, int dw, int dh) {
+    const int w = static_cast<int>(st.w), h = static_cast<int>(st.h);
+    static std::vector<uint32_t> px;
+    px.resize(static_cast<size_t>(w) * h);
+    const bool color = st.uv.size() >= static_cast<size_t>(w) * (h / 2);
+    auto C8 = [](int v) { return static_cast<uint32_t>(v < 0 ? 0 : v > 255 ? 255 : v); };
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* ly = &st.gray[static_cast<size_t>(y) * w];
+        const uint8_t* uv = color ? &st.uv[static_cast<size_t>((std::min)(y / 2, h / 2 - 1)) * w] : nullptr;
+        uint32_t* o = &px[static_cast<size_t>(y) * w];
+        for (int x = 0; x < w; ++x) {
+            const int c = 298 * (ly[x] - 16) + 128, i = (std::min)(x & ~1, (w & ~1) - 2);
+            const int u = uv ? uv[i] - 128 : 0, v = uv ? uv[i + 1] - 128 : 0;
+            o[x] = C8((c + 409 * v) >> 8) << 16 | C8((c - 100 * u - 208 * v) >> 8) << 8 | C8((c + 516 * u) >> 8);
+        }
+    }
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    SetStretchBltMode(dc, HALFTONE);
+    StretchDIBits(dc, dx, dy, dw, dh, 0, 0, w, h, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+}
 
 void Pill(HDC dc, RECT r, const std::wstring& text, COLORREF dot, COLORREF fg) {
     // halbtransparente Fläche über dem Kamerabild statt schwarzem Kasten
@@ -1033,30 +1056,7 @@ void PaintPreview(HWND h) {
         const int dw = static_cast<int>(w * scale), dh = static_cast<int>(hh * scale);
         const int dx = (cw - dw) / 2, dy = (ch - dh) / 2;
         if (!g.s.hideCamera && st.gray.size() >= static_cast<size_t>(w) * hh) {
-            static GrayBitmapInfo bi = [] {
-                GrayBitmapInfo b{};
-                for (int i = 0; i < 256; ++i) b.pal[i].rgbRed = b.pal[i].rgbGreen = b.pal[i].rgbBlue = static_cast<BYTE>(i);
-                return b;
-            }();
-            bi.hdr.biSize = sizeof(BITMAPINFOHEADER);
-            bi.hdr.biWidth = static_cast<LONG>(w);
-            bi.hdr.biHeight = -static_cast<LONG>(hh);
-            bi.hdr.biPlanes = 1;
-            bi.hdr.biBitCount = 8;
-            bi.hdr.biCompression = BI_RGB;
-            bi.hdr.biClrUsed = 256;
-            SetStretchBltMode(mem, HALFTONE);
-            // DIB-Zeilen müssen auf 4 Byte ausgerichtet sein: bei krummen Breiten umkopieren
-            const uint8_t* pixels = st.gray.data();
-            static std::vector<uint8_t> padded;
-            if (w % 4) {
-                const size_t stride = (w + 3) & ~3u;
-                padded.resize(stride * hh);
-                for (uint32_t y = 0; y < hh; ++y) std::memcpy(&padded[y * stride], &st.gray[static_cast<size_t>(y) * w], w);
-                pixels = padded.data();
-            }
-            StretchDIBits(mem, dx, dy, dw, dh, 0, 0, static_cast<int>(w), static_cast<int>(hh), pixels,
-                          reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, SRCCOPY);
+            DrawCamera(mem, st, dx, dy, dw, dh);
         }
         auto X = [&](float v) { return dx + static_cast<int>(v * scale); };
         auto Y = [&](float v) { return dy + static_cast<int>(v * scale); };
@@ -1189,6 +1189,7 @@ long CamFromSlider(const CamPropInfo& i, int s) {
     return (std::min)(i.max, (std::max)(i.min, v));
 }
 std::wstring CamValueText(int p, const CamPropInfo& i) {
+    if (i.isAuto) return L"Auto";
     if (p == kCamExposure && i.min < 0 && i.value <= 0)  // UVC: 2^Wert Sekunden
         return L"1/" + std::to_wstring(1L << (std::min)(30L, -i.value)) + L" s";
     if (p == kCamPowerLine) return i.value == 1 ? L"50 Hz" : i.value == 2 ? L"60 Hz" : i.value == 3 ? L"Auto" : L"Off";
@@ -1244,11 +1245,10 @@ void SetCam(int p, long v) {
 
 void CamDefaults() {
     for (int p = 0; p < kNumCamProps; ++p) {
-        const CamPropInfo& i = g.cam[p];
-        if (i.supported) g.engine.CamSet(p, g.engine.CamStartValue(p, i));
         g.s.camSet[p] = false;
     }
     SettingsChanged();
+    g.engine.CamReset();
     RefreshCamPage();
 }
 
@@ -1280,7 +1280,7 @@ std::wstring CalText(CalState c) {
         case CalState::kGood: return L"Done. The values stay fixed.";
         case CalState::kDark: return L"Still too dark. Add light in front of you and calibrate again.";
         case CalState::kBright: return L"Still too bright. Reduce the light and calibrate again.";
-        default: return L"Sets the image once for your light. Click again when the light changes.";
+        default: return L"Sets exposure and gain once for your light. Click again when the light changes.";
     }
 }
 
@@ -1302,29 +1302,7 @@ void PaintImage(HWND h) {
         const double scale = (std::min)(static_cast<double>(rc.right) / w, static_cast<double>(rc.bottom) / hh);
         const int dw = static_cast<int>(w * scale), dh = static_cast<int>(hh * scale);
         const int dx = (rc.right - dw) / 2, dy = (rc.bottom - dh) / 2;
-        static GrayBitmapInfo bi = [] {
-            GrayBitmapInfo b{};
-            for (int i = 0; i < 256; ++i) b.pal[i].rgbRed = b.pal[i].rgbGreen = b.pal[i].rgbBlue = static_cast<BYTE>(i);
-            return b;
-        }();
-        bi.hdr.biSize = sizeof(BITMAPINFOHEADER);
-        bi.hdr.biWidth = static_cast<LONG>(w);
-        bi.hdr.biHeight = -static_cast<LONG>(hh);
-        bi.hdr.biPlanes = 1;
-        bi.hdr.biBitCount = 8;
-        bi.hdr.biCompression = BI_RGB;
-        bi.hdr.biClrUsed = 256;
-        SetStretchBltMode(mem, HALFTONE);
-        const uint8_t* px = st.gray.data();
-        static std::vector<uint8_t> padded;
-        if (w % 4) {
-            const size_t stride = (w + 3) & ~3u;
-            padded.resize(stride * hh);
-            for (uint32_t y = 0; y < hh; ++y) std::memcpy(&padded[y * stride], &st.gray[static_cast<size_t>(y) * w], w);
-            px = padded.data();
-        }
-        StretchDIBits(mem, dx, dy, dw, dh, 0, 0, static_cast<int>(w), static_cast<int>(hh), px,
-                      reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, SRCCOPY);
+        DrawCamera(mem, st, dx, dy, dw, dh);
         if (st.light != Light::kUnknown) {
             const bool good = st.light == Light::kGood;
             const std::wstring lt = std::wstring(LightText(st.light)) + L"   \x00B7   Brightness " + std::to_wstring(st.lightLevel) + L" / 255";
@@ -1640,7 +1618,7 @@ void PaintSettings(HWND h) {
             if (g.s.tracker != 2)
                 Para(mem, kImgX + 176, kImgY + kImgH + 16, kImgW - 176, 40, CalText(g.live.cal));
             Para(mem, kImgX, kImgY + kImgH + 72, kImgW, 100,
-                 L"Tips:  Light from the front.  Exposure stops where the fps would drop.  Too dark: more Gain.  "
+                 L"Tips:  Light from the front.  Too dark or too bright: click Calibrate image.  "
                  L"Anti-flicker: 50 Hz in Europe.");
             break;
         }
@@ -1815,12 +1793,12 @@ void OnCommand(int id, int code) {
         // was im Treiber-Fenster geändert wurde, ins Profil übernehmen
         for (int p = 0; p < kNumCamProps; ++p) {
             CamPropInfo i;
-            if (g.engine.CamGet(p, i) && (i.value != g.cam[p].value || i.isAuto)) {
-                i.value = (std::min)(i.value, i.max);  // Belichtung nie so lang, dass die fps sinken
-                g.engine.CamSet(p, i.value);           // Automatik bleibt aus
-                g.s.camSet[p] = true;
-                g.s.camValue[p] = static_cast<int>(i.value);
-            }
+            if (!g.engine.CamGet(p, i) || (i.value == g.cam[p].value && i.isAuto == g.cam[p].isAuto)) continue;
+            g.s.camSet[p] = !i.isAuto;
+            if (i.isAuto) continue;
+            i.value = (std::min)(i.value, i.max);  // feste Belichtung nie so lang, dass die fps sinken
+            g.engine.CamSet(p, i.value);
+            g.s.camValue[p] = static_cast<int>(i.value);
         }
         SettingsChanged();
         RefreshCamPage();

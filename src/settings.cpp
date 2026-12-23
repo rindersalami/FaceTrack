@@ -122,11 +122,13 @@ bool Settings::Load(const std::wstring& f) {
     compact = GetInt(L"Anzeige", L"Kompakt", compact, f) != 0;
     trayHintShown = GetInt(L"Anzeige", L"TrayHinweis", trayHintShown, f) != 0;
     autoProfile = GetInt(L"Anzeige", L"ProfilProSpiel", autoProfile, f) != 0;
+    // Werte vor Version 2 (feste Belichtung, hochgezogenes Gamma) gelten nicht mehr: Standard der Kamera
+    const bool keepCam = tracker == 2 || GetInt(L"Bild", L"Version", 1, f) >= 2;
     for (int p = 0; p < kCamProps; ++p) {
         const std::wstring k = std::wstring(kCamKeys[p]);
         const int v = GetInt(L"Bild", k.c_str(), kUnset, f);
         // frühere Automatik-Werte zählen nicht: die hat die Kamera gewählt, nicht der Nutzer
-        camSet[p] = v != kUnset && GetInt(L"Bild", (k + L"Auto").c_str(), 0, f) == 0;
+        camSet[p] = keepCam && v != kUnset && GetInt(L"Bild", (k + L"Auto").c_str(), 0, f) == 0;
         camValue[p] = camSet[p] ? v : 0;
     }
     keyCenter = GetHotkey(L"Zentrieren", keyCenter, f);
@@ -206,6 +208,7 @@ bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Anzeige", L"TrayHinweis", trayHintShown ? 1 : 0, f);
     PutInt(L"Anzeige", L"ProfilProSpiel", autoProfile ? 1 : 0, f);
     WritePrivateProfileSectionW(L"Bild", L"", f.c_str());  // nicht gesetzte Werte entfernen
+    PutInt(L"Bild", L"Version", 2, f);
     for (int p = 0; p < kCamProps; ++p) {
         if (!camSet[p]) continue;
         const std::wstring k = std::wstring(kCamKeys[p]);

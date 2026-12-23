@@ -162,7 +162,8 @@ bool TrackingEngine::Start(const Settings& s, std::string& error) {
         return false;
     }
     static_assert(Settings::kCamProps == kNumCamProps, "Kamera-Einstellungen");
-    // Bildeinstellungen anwenden. Keine Automatik: die senkt bei wenig Licht die Bildrate.
+    // Bildeinstellungen anwenden: eigene Werte fest, sonst Standard der Kamera.
+    // Keine Belichtungs-Automatik: die senkt bei wenig Licht die Bildrate oder nimmt die Farbe aus dem Bild.
     for (int p = 0; p < kNumCamProps; ++p) {
         CamPropInfo i;
         camWasAuto_[p] = false;
@@ -173,12 +174,8 @@ bool TrackingEngine::Start(const Settings& s, std::string& error) {
             if (p == kCamExposure) v = (std::min)(v, cam_.MaxExposure(i));  // sonst sinkt die Bildrate
             cam_.SetControl(p, v, false);
         }
-        else if (i.isAuto || p == kCamExposure) {
-            long v = cam_.StartValue(p, i);
-            // IR: kurz belichten, damit nur die LEDs hell sind
-            if (usePoints_ && p == kCamExposure && i.min < 0) v = (std::max)(i.min, (std::min)(v, -8L));
-            if (usePoints_ && p == kCamExposure && i.min >= 0) v = i.min + (i.def - i.min) / 6;
-            cam_.SetControl(p, v, false);
+        else {
+            ResetControl(p);
         }
     }
     {
@@ -214,6 +211,20 @@ bool TrackingEngine::Start(const Settings& s, std::string& error) {
     thread_ = std::thread(&TrackingEngine::Loop, this);
     outThread_ = std::thread(&TrackingEngine::OutputLoop, this);
     return true;
+}
+
+void TrackingEngine::ResetControl(int p) {
+    CamPropInfo i;
+    if (!cam_.GetControl(p, i)) return;
+    if (p != kCamExposure) {
+        cam_.SetControl(p, i.def, false);
+        return;
+    }
+    long v = cam_.StartValue(p, i);
+    // IR: kurz belichten, damit nur die LEDs hell sind
+    if (usePoints_ && i.min < 0) v = (std::max)(i.min, (std::min)(v, -8L));
+    if (usePoints_ && i.min >= 0) v = i.min + (i.def - i.min) / 6;
+    cam_.SetControl(p, v, false);
 }
 
 void TrackingEngine::OutputLoop() {
@@ -343,10 +354,12 @@ LiveState TrackingEngine::Snapshot(bool withImage) {
     if (withImage) {
         s = state_;
     } else {
-        std::vector<uint8_t> keep;
-        keep.swap(state_.gray);
+        std::vector<uint8_t> y, uv;
+        y.swap(state_.gray);
+        uv.swap(state_.uv);
         s = state_;
-        state_.gray.swap(keep);
+        state_.gray.swap(y);
+        state_.uv.swap(uv);
     }
     s.paused = paused_;
     s.zeroHeld = zeroHeld_;
@@ -454,14 +467,14 @@ void TrackingEngine::Loop() {
         } else {
             r = tracker_.Process(frame);
         }
-        // Gesichtspunkte leicht glätten wie AITrack: 60 % neues Bild, 40 % voriges (bei 30 fps)
+        // Gesichtspunkte leicht glätten wie AITrack: 60 % dieses Bild, 40 % das vorige (ungeglättet)
         if (r.found && r.hasLandmarks) {
-            const float a = 1.0f - std::pow(0.4f, static_cast<float>(30.0 / camFps));  // 60 fps wirkt gleich
+            const std::array<Landmark, 66> now = r.lm;
             for (size_t i = 0; i < r.lm.size() && lmPrevValid; ++i) {
-                r.lm[i].x = lmPrev[i].x + (r.lm[i].x - lmPrev[i].x) * a;
-                r.lm[i].y = lmPrev[i].y + (r.lm[i].y - lmPrev[i].y) * a;
+                r.lm[i].x = 0.6f * now[i].x + 0.4f * lmPrev[i].x;
+                r.lm[i].y = 0.6f * now[i].y + 0.4f * lmPrev[i].y;
             }
-            lmPrev = r.lm;
+            lmPrev = now;
             lmPrevValid = true;
         } else {
             lmPrevValid = false;
@@ -609,6 +622,7 @@ void TrackingEngine::Loop() {
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             state_.gray.swap(frame.y);
+            state_.uv.swap(frame.uv);
             state_.w = frame.width;
             state_.h = frame.height;
             state_.face = r;

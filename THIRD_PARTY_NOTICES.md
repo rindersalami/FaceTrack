@@ -36,7 +36,13 @@ TrackIR game IDs, names and the per-game keys. The TrackIR (`NPClient.dll` / `NP
 FreeTrack (`FreeTrackClient.dll` / `FreeTrackClient64.dll`) interfaces follow opentrack's
 `contrib/npclient` and `freetrackclient` (ISC License).
 
-## Face tracking models (models/*.onnx)
+## Face detector (models/face_detection.onnx)
+
+YuNet by Shiqi Yu et al. (https://github.com/ShiqiYu/libfacedetection), taken from AITrack
+(https://github.com/AIRLegend/aitrack, MIT License); only the declared input size was changed to 114 x 114.
+The steps of Face Track follow AITrack.
+
+## Face tracking models (models/lm_model*.onnx)
 
 The models come from **OpenSeeFace** by Emiliano Gerardo (emilianavt),
 https://github.com/emilianavt/OpenSeeFace, licensed under the BSD 2-Clause License:

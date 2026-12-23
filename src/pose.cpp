@@ -191,8 +191,8 @@ bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) 
         img_[n_][1] = lm[i].y;
         ++n_;
     }
-    if (!have_) {
-        // Startwert: frontal, Abstand aus der Breite Kiefer links-rechts (Punkte 0 und 16)
+    {
+        // Startwert in jedem Bild neu: frontal, Abstand aus der Breite Kiefer links-rechts (Punkte 0 und 16)
         std::memcpy(R_, kR0, sizeof(R_));
         const double dx = lm[16].x - lm[0].x, dy = lm[16].y - lm[0].y;
         const double pix = std::sqrt(dx * dx + dy * dy);
@@ -202,7 +202,7 @@ bool PoseEstimator::Estimate(const std::array<Landmark, 66>& lm, HeadPose& out) 
         t_[1] = (lm[30].y - cy_) * t_[2] / fx_;
     }
 
-    // Levenberg-Marquardt, Startwert = Pose aus dem letzten Bild
+    // Levenberg-Marquardt
     double R[9], t[3];
     std::memcpy(R, R_, sizeof(R));
     std::memcpy(t, t_, sizeof(t));
