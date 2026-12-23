@@ -63,6 +63,8 @@ Hotkey GetHotkey(const wchar_t* key, const Hotkey& def, const std::wstring& f) {
     return h;
 }
 
+float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
 }  // namespace
 
 Settings::Settings() {
@@ -100,7 +102,14 @@ bool Settings::Load(const std::wstring& f) {
     camFps = GetInt(L"Kamera", L"Bildrate", camFps, f);
     smoothRot = GetInt(L"Glaettung", L"DrehungGlaettung", smoothRot, f);
     smoothPos = GetInt(L"Glaettung", L"PositionGlaettung", smoothPos, f);
-    filterMode = GetInt(L"Glaettung", L"FilterWahl", filterMode, f) == 1 ? 1 : 0;
+    filterMode = GetInt(L"Glaettung", L"FilterWahl", filterMode, f);
+    if (filterMode < 0 || filterMode > 2) filterMode = 2;
+    // Ältere Datei ohne Accela: Easy war dort die Vorgabe, jetzt ist es Accela. Custom war gewählt und bleibt.
+    if (filterMode == 0 && GetStr(L"Glaettung", L"AccelaRotSmoothing", f).empty()) filterMode = 2;
+    accela.smoothRot = Clamp(GetFloat(L"Glaettung", L"AccelaRotSmoothing", accela.smoothRot, f), 0.05f, 2.5f);
+    accela.deadRot = Clamp(GetFloat(L"Glaettung", L"AccelaRotDeadzone", accela.deadRot, f), 0.0f, 0.2f);
+    accela.smoothPos = Clamp(GetFloat(L"Glaettung", L"AccelaPosSmoothing", accela.smoothPos, f), 0.05f, 1.5f);
+    accela.deadPos = Clamp(GetFloat(L"Glaettung", L"AccelaPosDeadzone", accela.deadPos, f), 0.0f, 1.0f);
     // Custom beginnt beim ersten Mal mit den Werten von Easy
     custom.smoothRot = GetInt(L"Glaettung", L"EigenDrehung", smoothRot, f);
     custom.reactRot = GetInt(L"Glaettung", L"EigenDrehungReaktion", custom.reactRot, f);
@@ -181,6 +190,10 @@ bool Settings::Save(const std::wstring& f) const {
     PutInt(L"Glaettung", L"DrehungGlaettung", smoothRot, f);
     PutInt(L"Glaettung", L"PositionGlaettung", smoothPos, f);
     PutInt(L"Glaettung", L"FilterWahl", filterMode, f);
+    PutFloat(L"Glaettung", L"AccelaRotSmoothing", accela.smoothRot, f);
+    PutFloat(L"Glaettung", L"AccelaRotDeadzone", accela.deadRot, f);
+    PutFloat(L"Glaettung", L"AccelaPosSmoothing", accela.smoothPos, f);
+    PutFloat(L"Glaettung", L"AccelaPosDeadzone", accela.deadPos, f);
     PutInt(L"Glaettung", L"EigenDrehung", custom.smoothRot, f);
     PutInt(L"Glaettung", L"EigenDrehungReaktion", custom.reactRot, f);
     PutInt(L"Glaettung", L"EigenPosition", custom.smoothPos, f);
@@ -248,6 +261,7 @@ double FilterBeta(int react, bool rotation) {
 Settings::Custom Settings::ActiveFilter() const {
     if (filterMode == 1) return custom;
     Custom c;
+    if (filterMode == 2) return c;  // Accela: nur der Vorfilter der Gesichtspunkte nutzt davon etwas
     c.smoothRot = smoothRot;
     c.smoothPos = smoothPos;
     c.steady = smoothRot;

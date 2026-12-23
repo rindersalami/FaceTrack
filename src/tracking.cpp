@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "accela.h"
 #include "head_filter.h"
 
 namespace {
@@ -124,6 +125,13 @@ void ShapePosition(const Settings& cfg, const float in[kNumAxes], float out[kNum
     }
 }
 
+// Kurven: Kopf -> Spiel (noch ohne Vorzeichen-Umkehr)
+void MapPose(const Settings& cfg, const float in[kNumAxes], float out[kNumAxes]) {
+    for (int a = 0; a < kNumAxes; ++a) out[a] = cfg.axis[a].enabled ? cfg.axis[a].Map(in[a]) : 0.0f;
+    ShapePosition(cfg, in, out);
+}
+float OutSign(const Settings& cfg, int a) { return kBaseSign[a] * (cfg.axis[a].invert ? -1.0f : 1.0f); }
+
 }  // namespace
 
 bool TrackingEngine::Start(const Settings& s, std::string& error) {
@@ -193,6 +201,7 @@ bool TrackingEngine::Start(const Settings& s, std::string& error) {
         std::lock_guard<std::mutex> lock(targetMutex_);
         std::memset(target_, 0, sizeof(target_));
         targetSeq_ = 0;
+        targetIsPose_ = accelaReset_ = false;
     }
     run_ = true;
     thread_ = std::thread(&TrackingEngine::Loop, this);
@@ -213,13 +222,35 @@ void TrackingEngine::OutputLoop() {
     constexpr double kTick = 0.004;  // 250 Hz
 
     float cur[kNumAxes] = {}, from[kNumAxes] = {}, to[kNumAxes] = {};
+    float aim[kNumAxes] = {};  // Accela: gleitendes Ziel vor dem Filter
     uint64_t seenSeq = 0;
     double rampStart = NowSec(), rampDur = 1.0 / 30.0, lastTarget = 0, interval = 1.0 / 30.0;
+    Accela accela;
+    bool accelaOn = false;
+    double lastTick = NowSec();
+    Settings cfg;
+    int cfgVersion = -1;
 
     while (run_) {
         const double now = NowSec();
+        const double dt = (std::min)(0.1, now - lastTick);
+        lastTick = now;
+        if (settingsVersion_ != cfgVersion) {
+            std::lock_guard<std::mutex> lock(settingsMutex_);
+            cfg = settings_;
+            cfgVersion = settingsVersion_;
+            accela.SetParams(cfg.accela.smoothRot, cfg.accela.deadRot, cfg.accela.smoothPos, cfg.accela.deadPos);
+        }
+        bool pose = false;
         {
             std::lock_guard<std::mutex> lock(targetMutex_);
+            pose = targetIsPose_;
+            const bool fresh = pose && (accelaReset_ || !accelaOn);  // eingeschaltet oder neu zentriert
+            accelaReset_ = false;
+            if (fresh) {
+                accela.Reset();
+                std::memcpy(aim, target_, sizeof(aim));
+            }
             if (targetSeq_ != seenSeq) {
                 seenSeq = targetSeq_;
                 if (lastTarget > 0) {
@@ -227,7 +258,7 @@ void TrackingEngine::OutputLoop() {
                     if (gap > 0.005 && gap < 0.2) interval += (gap - interval) * 0.2;
                 }
                 lastTarget = now;
-                std::memcpy(from, cur, sizeof(cur));
+                std::memcpy(from, pose ? aim : cur, sizeof(from));
                 std::memcpy(to, target_, sizeof(to));
                 rampStart = now;
                 // genau bis zum nächsten erwarteten Kamerabild gleiten
@@ -236,7 +267,27 @@ void TrackingEngine::OutputLoop() {
         }
         double f = (now - rampStart) / rampDur;
         if (f > 1.0) f = 1.0;
-        for (int a = 0; a < kNumAxes; ++a) cur[a] = from[a] + (to[a] - from[a]) * static_cast<float>(f);
+        // Accela gleitet das Ziel statt der Ausgabe: Stufen von Bild zu Bild würden beim Drehen ruckeln
+        float* glide = pose ? aim : cur;
+        for (int a = 0; a < kNumAxes; ++a) glide[a] = from[a] + (to[a] - from[a]) * static_cast<float>(f);
+        accelaOn = pose;
+        if (pose) {
+            double in[kNumAxes], flt[kNumAxes];
+            float head[kNumAxes], out[kNumAxes];
+            for (int a = 0; a < kNumAxes; ++a) in[a] = aim[a];
+            accela.Filter(in, flt, dt);
+            for (int a = 0; a < kNumAxes; ++a) head[a] = static_cast<float>(flt[a]);
+            MapPose(cfg, head, out);
+            // Angehalten: letzter Blick bleibt stehen.  Geradeaus halten: Mitte.
+            const bool paused = paused_, zero = zeroHeld_;
+            for (int a = 0; a < kNumAxes; ++a) {
+                if (zero) cur[a] = 0;
+                else if (!paused) cur[a] = out[a] * OutSign(cfg, a);
+            }
+            std::lock_guard<std::mutex> lock(targetMutex_);
+            std::memcpy(accelaPose_, head, sizeof(head));
+            std::memcpy(accelaOut_, out, sizeof(out));
+        }
 
         HeadPose send;
         send.valid = true;
@@ -441,7 +492,8 @@ void TrackingEngine::Loop() {
         lastTs = ts;
         const double dt = dtRaw > 0 && dtRaw < 1.0 ? dtRaw : 1.0 / 30.0;
         if (dcs_.TakeRecenterRequest()) centerRequest_ = true;  // Zentrieren-Taste in DCS
-        bool poseOk = false;
+        bool poseOk = false, recentered = false;
+        const bool accela = cfg.filterMode == 2;
         const PoseEstimator* shown = &estimator;  // für die Achsen im Bild
         if (useBoth_) {
             HeadPose face, net;
@@ -488,9 +540,12 @@ void TrackingEngine::Loop() {
             // Erst zentrieren, wenn die Gesichtsform gelernt ist (sonst verschiebt sich die Mitte danach).
             // Schaut man am Anfang nicht zur Kamera, nach 4 s ohne Formlernen weiter.
             if (!estimator.ShapeReady() && validStreak >= 4 * kCenterAfter) estimator.SkipShape();
-            if (!filter.HasCenter() && validStreak >= kCenterAfter && estimator.ShapeReady()) filter.SetCenter(smooth);
-            if (centerRequest_.exchange(false)) filter.SetCenter(smooth);
-            centered = filter.Centered(smooth);
+            if ((!filter.HasCenter() && validStreak >= kCenterAfter && estimator.ShapeReady()) || centerRequest_.exchange(false)) {
+                filter.SetCenter(smooth);
+                recentered = true;
+            }
+            // Accela bekommt die ungefilterte Haltung und glättet im Ausgabe-Thread
+            centered = filter.Centered(accela ? raw : smooth);
             if (centered.valid) lastCentered = centered;
         } else {
             ++lostFrames;
@@ -509,14 +564,29 @@ void TrackingEngine::Loop() {
         // Kurven: Eingang -> Ausgang.
         float out[kNumAxes];
         std::memcpy(out, lastOut, sizeof(out));
-        if (centered.valid) {
-            const float in[kNumAxes] = {centered.yaw, centered.pitch, centered.roll,
-                                        centered.x, centered.y, centered.z};
-            for (int a = 0; a < kNumAxes; ++a) {
-                const AxisSettings& ax = cfg.axis[a];
-                out[a] = ax.enabled ? ax.Map(in[a]) : 0.0f;
+        const float in[kNumAxes] = {centered.yaw, centered.pitch, centered.roll, centered.x, centered.y, centered.z};
+        if (accela) {
+            // Haltung weitergeben; ohne brauchbares Bild bleibt das letzte Ziel stehen
+            std::lock_guard<std::mutex> lock(targetMutex_);
+            if (centered.valid) {
+                if (targetIsPose_ && !recentered) {  // Anzeige: was der Filter gerade ausgibt
+                    centered.yaw = accelaPose_[0];
+                    centered.pitch = accelaPose_[1];
+                    centered.roll = accelaPose_[2];
+                    centered.x = accelaPose_[3];
+                    centered.y = accelaPose_[4];
+                    centered.z = accelaPose_[5];
+                    std::memcpy(out, accelaOut_, sizeof(out));
+                }
+                std::memcpy(target_, in, sizeof(in));
+                targetIsPose_ = true;
+                if (recentered) accelaReset_ = true;
+                ++targetSeq_;
+                std::memcpy(lastOut, out, sizeof(out));
             }
-            ShapePosition(cfg, in, out);
+            for (float& v : outVel) v = 0;
+        } else if (centered.valid) {
+            MapPose(cfg, in, out);
             for (int a = 0; a < kNumAxes; ++a) outVel[a] = 0.5f * outVel[a] + 0.5f * (out[a] - lastOut[a]);
             std::memcpy(lastOut, out, sizeof(out));
         } else if (lostFrames <= kMaxLostFrames) {
@@ -534,15 +604,15 @@ void TrackingEngine::Loop() {
         // Geradeaus halten: solange gedrückt, Blick nach vorn.
         float send[kNumAxes];
         for (int a = 0; a < kNumAxes; ++a) {
-            const float sign = kBaseSign[a] * (cfg.axis[a].invert ? -1.0f : 1.0f);
-            float v = out[a] * sign;
+            float v = out[a] * OutSign(cfg, a);
             if (paused_) v = lastSent[a];
             if (zeroHeld_) v = 0.0f;
             send[a] = v;
             if (!paused_ && !zeroHeld_) lastSent[a] = v;
         }
-        {
+        if (!accela) {
             std::lock_guard<std::mutex> lock(targetMutex_);
+            targetIsPose_ = false;
             std::memcpy(target_, send, sizeof(send));
             ++targetSeq_;
         }

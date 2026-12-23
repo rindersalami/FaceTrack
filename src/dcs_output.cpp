@@ -47,20 +47,33 @@ bool DcsOutput::Open(std::string& error) {
         error = "Could not create shared memory";
         return false;
     }
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        // Ein zweiter facetrack.exe läuft schon
-        CloseHandle(h);
-        error = "facetrack.exe is already running";
-        return false;
-    }
+    const bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
     shm_ = static_cast<FaceTrackShared*>(MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(FaceTrackShared)));
     if (!shm_) {
         CloseHandle(h);
         error = "Could not map shared memory";
         return false;
     }
+    // Den Speicher gibt es schon: entweder schreibt gerade ein zweites facetrack.exe (250-mal pro Sekunde),
+    // oder ein laufendes Spiel hält ihn vom letzten Mal offen. Dann einfach weiterbenutzen.
+    if (existed && shm_->alive && GetTickCount64() - shm_->tickMs < 1000) {
+        UnmapViewOfFile(shm_);
+        shm_ = nullptr;
+        CloseHandle(h);
+        error = "facetrack.exe is already running";
+        return false;
+    }
     map_ = h;
-    std::memset(const_cast<FaceTrackShared*>(shm_), 0, sizeof(FaceTrackShared));
+    if (existed && shm_->magic == kFaceTrackMagic && shm_->version == kFaceTrackVersion) {
+        // Spiele-Nummer und Zähler behalten: das Spiel meldet sich nur einmal an
+        if (shm_->seq & 1) InterlockedIncrement(&shm_->seq);  // beim Schreiben abgebrochen
+        InterlockedIncrement(&shm_->seq);
+        shm_->yaw = shm_->pitch = shm_->roll = shm_->x = shm_->y = shm_->z = 0;
+        InterlockedIncrement(&shm_->seq);
+        InterlockedExchange(&shm_->recenter, 0);
+    } else {
+        std::memset(const_cast<FaceTrackShared*>(shm_), 0, sizeof(FaceTrackShared));
+    }
     shm_->magic = kFaceTrackMagic;
     shm_->version = kFaceTrackVersion;
     shm_->tickMs = GetTickCount64();

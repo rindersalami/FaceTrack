@@ -337,14 +337,17 @@ bool ImportOpenTrack(const std::wstring& path, const Settings& base, const std::
              (rot ? L"°" : L" cm") + L", " + how + (ax.invert ? L", inverted" : L"") + L"\n";
     }
 
-    // Filter: accela -> Glättung (Regler 0..1 auf unsere Skala)
+    // Filter: Accela mit denselben Reglern
     const std::string* filter = Get(ini, "modules", "filter-dll");
     if (filter && Lower(*filter) == "accela") {
         double t;
-        if (ReadSlider(ini, "accela-sliders", "rotation-sensitivity", t)) out.smoothRot = static_cast<int>(std::lround(30 + 50 * t));
-        if (ReadSlider(ini, "accela-sliders", "translation-sensitivity", t)) out.smoothPos = static_cast<int>(std::lround(30 + 50 * t));
-        // accela-Totzone -> Ruhe beim Stillhalten
-        n += L"  Filter accela \u2192 smoothing " + std::to_wstring(out.smoothRot) + L" / " + std::to_wstring(out.smoothPos) + L"\n";
+        auto& ac = out.accela;
+        if (ReadSlider(ini, "accela-sliders", "rotation-sensitivity", t)) ac.smoothRot = static_cast<float>(0.05 + 2.45 * t);
+        if (ReadSlider(ini, "accela-sliders", "rotation-deadzone", t)) ac.deadRot = static_cast<float>(0.2 * t);
+        if (ReadSlider(ini, "accela-sliders", "translation-sensitivity", t)) ac.smoothPos = static_cast<float>(0.05 + 1.45 * t);
+        if (ReadSlider(ini, "accela-sliders", "translation-deadzone", t)) ac.deadPos = static_cast<float>(t);
+        out.filterMode = 2;
+        n += L"  Filter: Accela, same slider values\n";
     } else if (filter) {
         n += L"  Filter " + Widen(*filter) + L": not converted, kept current smoothing\n";
     }

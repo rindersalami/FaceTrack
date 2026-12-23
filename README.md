@@ -1,4 +1,4 @@
-﻿# FaceTrack
+# FaceTrack
 
 Lightweight webcam head tracker for **DCS World**. No TrackIR hardware needed:
 FaceTrack tracks your face with any webcam and DCS sees it as a TrackIR device.
@@ -12,7 +12,7 @@ FaceTrack tracks your face with any webcam and DCS sees it as a TrackIR device.
 - Shows which game is connected, and loads that game's profile automatically
 - Four trackers: Face, Neuralnet, Face + Neuralnet together, and IR (three infrared points on a clip or cap)
 - Finds cameras through Media Foundation, DirectShow (older and virtual cameras) and the PlayStation Eye (PS3) directly over USB
-- Two filters: Easy (rotation and movement) and Custom (all sliders)
+- Three filters: Accela (default, smoothing and deadzone), Easy (rotation and movement) and Custom (all sliders)
 - Fixed exposure, with a hint when the image is too dark or too bright; image settings (exposure, gain, brightness, contrast, anti-flicker …) with live picture
 - 250 Hz smooth output, landmark pre-filter, adaptive smoothing with reaction control and anti-shake when still
 - Response curves per axis (yaw, pitch, roll, X, Y, Z), separately for the - and + side or symmetric, invert, limits; switch between Linear and your own Custom curve, which is kept in the profile

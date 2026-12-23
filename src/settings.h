@@ -66,8 +66,12 @@ struct Settings {
     int camWidth = 640, camHeight = 480;  // gewünschter Kameramodus
     int camFps = 30;
 
-    // Filter: 0 = Easy (zwei Regler 0..100: links direkt, rechts ruhig), 1 = Custom (alle Regler)
-    int filterMode = 0;
+    // Filter: 2 = Accela (Standard), 0 = Easy (zwei Regler 0..100: links direkt, rechts ruhig), 1 = Custom (alle Regler)
+    int filterMode = 2;
+    struct AccelaSettings {
+        float smoothRot = 1.5f, deadRot = 0.03f;  // 0.05..2.5 / 0..0.2 Grad
+        float smoothPos = 1.0f, deadPos = 0.1f;   // 0.05..1.5 / 0..1 cm
+    } accela;
     int smoothRot = 50;
     int smoothPos = 50;
     // Custom. Mit den Vorgaben verhält es sich wie Easy auf 50.

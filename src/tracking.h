@@ -81,7 +81,7 @@ public:
 
 private:
     void Loop();
-    void OutputLoop();  // 250 Hz: gleitet weich zwischen den 30-Hz-Kamerawerten
+    void OutputLoop();  // 250 Hz: Accela-Filter oder weiches Gleiten zwischen den Kamerawerten
 
     Camera cam_;
     FaceTracker tracker_;
@@ -98,6 +98,9 @@ private:
     std::mutex targetMutex_;
     float target_[kNumAxes] = {};
     uint64_t targetSeq_ = 0;
+    // Accela läuft im Ausgabe-Thread: target_ ist dann die zentrierte Haltung vor Filter und Kurven
+    bool targetIsPose_ = false, accelaReset_ = false;
+    float accelaPose_[kNumAxes] = {}, accelaOut_[kNumAxes] = {};  // zurück zum Anzeigen: gefiltert / nach Kurven
     std::atomic<bool> run_{false};
     std::atomic<bool> centerRequest_{false};
     std::atomic<bool> paused_{false};

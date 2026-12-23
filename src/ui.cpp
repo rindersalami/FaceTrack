@@ -97,7 +97,7 @@ struct Ctl {
     ButtonKind bkind = kNormal;
     std::wstring text;
     bool hover = false, pressed = false, selected = false, on = false;
-    int value = 50;
+    int value = 50, maxValue = 100;
     bool hideValue = false;  // Regler ohne Zahl rechts (Wert steht woanders)
     Hotkey key;
     bool capturing = false;
@@ -309,7 +309,7 @@ void PaintSlider(HDC dc, const RECT& rc, const Ctl& c) {
     RECT under{tr.left, tr.top + 1, tr.right, tr.bottom + 1};
     FillRound(dc, under, S(3), RGB(70, 71, 76), RGB(70, 71, 76));
     FillGradient(dc, tr, S(3), RGB(16, 16, 18), RGB(30, 30, 33), RGB(12, 12, 14));
-    const int x = tr.left + (tr.right - tr.left) * c.value / 100;
+    const int x = tr.left + (tr.right - tr.left) * c.value / c.maxValue;
     RECT fill{tr.left + 1, tr.top + 1, x, tr.bottom - 1};
     if (x > tr.left + S(3)) FillGradient(dc, fill, S(2), RGB(255, 170, 110), RGB(210, 96, 40), RGB(210, 96, 40));
     // gewölbter Griff
@@ -386,7 +386,7 @@ void Paint(HWND h) {
 }
 
 void SetSlider(HWND h, Ctl* c, int v) {
-    v = (std::max)(0, (std::min)(100, v));
+    v = (std::max)(0, (std::min)(c->maxValue, v));
     if (v != c->value) {
         c->value = v;
         InvalidateRect(h, nullptr, FALSE);
@@ -398,7 +398,9 @@ void SliderFromMouse(HWND h, Ctl* c, int mx) {
     RECT rc;
     GetClientRect(h, &rc);
     const RECT tr = SliderTrack(rc, c->hideValue);
-    SetSlider(h, c, (mx - tr.left) * 100 / (std::max)(1, static_cast<int>(tr.right - tr.left)));
+    const int w = (std::max)(1, static_cast<int>(tr.right - tr.left));
+    // wenige Schritte: zum nächsten Schritt runden, sonst springt der Griff von der Maus weg
+    SetSlider(h, c, ((mx - tr.left) * c->maxValue + (c->maxValue < 100 ? w / 2 : 0)) / w);
 }
 
 UINT CurrentMods() {
@@ -530,7 +532,7 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSEWHEEL:
             if (c && c->kind == kSlider) {
-                SetSlider(h, c, c->value + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 2 : -2));
+                SetSlider(h, c, c->value + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1) * (c->maxValue < 100 ? 1 : 2));
                 return 0;
             }
             break;
@@ -574,7 +576,7 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     case VK_PRIOR: SetSlider(h, c, c->value + 10); return 0;
                     case VK_NEXT: SetSlider(h, c, c->value - 10); return 0;
                     case VK_HOME: SetSlider(h, c, 0); return 0;
-                    case VK_END: SetSlider(h, c, 100); return 0;
+                    case VK_END: SetSlider(h, c, c->maxValue); return 0;
                 }
             } else if (vk == VK_SPACE || vk == VK_RETURN) {
                 if (c->kind == kKey) {
@@ -806,12 +808,15 @@ bool ToggleGet(HWND t) {
 HWND Slider(HWND parent, int id, int x, int y, int w, int h) { return MakeCtl(parent, id, kSlider, kNormal, L"", x, y, w, h); }
 void SliderSet(HWND s, int v) {
     if (Ctl* c = Get(s); c && c->value != v) {
-        c->value = (std::max)(0, (std::min)(100, v));
+        c->value = (std::max)(0, (std::min)(c->maxValue, v));
         InvalidateRect(s, nullptr, FALSE);
     }
 }
 void SliderHideValue(HWND s) {
     if (Ctl* c = Get(s)) c->hideValue = true;
+}
+void SliderMax(HWND s, int max) {
+    if (Ctl* c = Get(s)) c->maxValue = max;
 }
 int SliderGet(HWND s) {
     const Ctl* c = Get(s);

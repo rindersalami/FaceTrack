@@ -75,6 +75,7 @@ HWND Slider(HWND parent, int id, int x, int y, int w, int h);
 void SliderSet(HWND s, int v);
 int SliderGet(HWND s);
 void SliderHideValue(HWND s);
+void SliderMax(HWND s, int max);  // Schritte 0..max statt 0..100
 
 // Tastenfeld: anklicken, Tastenkombination drücken (Entf = löschen, Esc = abbrechen)
 constexpr WORD kKeyChanged = 0x7002;

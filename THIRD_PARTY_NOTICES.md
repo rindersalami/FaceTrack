@@ -7,6 +7,15 @@
 ISC License for the code). The pre- and post-processing follows opentrack's `tracker-neuralnet`.
 The model files themselves are not distributed with FaceTrack.
 
+## Accela filter
+
+`src/accela.h` follows opentrack's Accela filter (`filter-accela`, https://github.com/opentrack/opentrack):
+
+> Copyright (c) 2012-2016 Stanislaw Halik
+>
+> Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby
+> granted, provided that the above copyright notice and this permission notice appear in all copies.
+
 ## PlayStation Eye helper (FaceTrackPS3Eye.exe)
 
 A separate program under the GNU GPL, version 2 or later. Source and license text: [ps3eye](ps3eye). It is based on the

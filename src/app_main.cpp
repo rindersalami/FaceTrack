@@ -110,6 +110,7 @@ enum Id {
     // Filter: Auswahl und die Regler von Custom (Reihenfolge wie kCust)
     IdFilterMode = 440,
     IdCustFirst = 450,  // 450..457
+    IdAccFirst = 460,   // 460..463
 };
 
 enum Page { kPageAxes, kPageSmoothing, kPageHotkeys, kPageCamera, kPageImage, kPageProfiles, kNumPages };
@@ -210,7 +211,31 @@ struct App {
 };
 App g;
 
-const wchar_t* const kFilterNames[] = {L"Easy", L"Custom"};
+// Reihenfolge in der Auswahl; id = Settings::filterMode
+struct FilterInfo {
+    int id;
+    const wchar_t* name;
+};
+const FilterInfo kFilters[] = {{2, L"Accela"}, {0, L"Easy"}, {1, L"Custom"}};
+struct AccelaSlider {
+    float Settings::AccelaSettings::*value;
+    float lo, step;
+    int steps;
+    const wchar_t* cap;
+    const wchar_t* unit;
+};
+const AccelaSlider kAcc[] = {
+    {&Settings::AccelaSettings::smoothRot, 0.05f, 0.05f, 49, L"Smoothing", L"\u00B0"},
+    {&Settings::AccelaSettings::deadRot, 0, 0.01f, 20, L"Deadzone", L"\u00B0"},
+    {&Settings::AccelaSettings::smoothPos, 0.05f, 0.05f, 29, L"Smoothing", L" cm"},
+    {&Settings::AccelaSettings::deadPos, 0, 0.05f, 20, L"Deadzone", L" cm"}};
+constexpr int kNumAcc = sizeof(kAcc) / sizeof(kAcc[0]);
+int AccY(int i) { return 124 + i * 82 + (i / 2) * 48; }
+std::wstring AccText(int i, float v) {
+    wchar_t b[32];
+    swprintf_s(b, L"%.4g%s", v, kAcc[i].unit);
+    return b;
+}
 struct CustomSlider {
     int Settings::Custom::*value;
     const wchar_t* cap;
@@ -606,13 +631,20 @@ void FillDevices() {
     SendMessageW(dev, CB_SETCURSEL, Camera::FindDevice(g.s.deviceName, g.s.device), 0);
 }
 
+void SelectFilter() {
+    for (int i = 0; i < 3; ++i)
+        if (kFilters[i].id == g.s.filterMode) SendMessageW(Ctl(IdFilterMode), CB_SETCURSEL, i, 0);
+}
+
 void LoadControls() {
     g.loading = true;
     ui::ToggleSet(Ctl(IdHideCam), g.s.hideCamera);
     ui::SliderSet(Ctl(IdSmoothRot), g.s.smoothRot);
     ui::SliderSet(Ctl(IdSmoothPos), g.s.smoothPos);
     SelectTracker();
-    SendMessageW(Ctl(IdFilterMode), CB_SETCURSEL, g.s.filterMode, 0);
+    SelectFilter();
+    for (int i = 0; i < kNumAcc; ++i)
+        ui::SliderSet(Ctl(IdAccFirst + i), static_cast<int>(std::lround((g.s.accela.*kAcc[i].value - kAcc[i].lo) / kAcc[i].step)));
     for (int i = 0; i < kNumCust; ++i) ui::SliderSet(Ctl(IdCustFirst + i), g.s.custom.*kCust[i].value);
     SendMessageW(Ctl(IdPointModel), CB_SETCURSEL, g.s.pointModel, 0);
     ui::SliderSet(Ctl(IdPointThresh), g.s.pointThreshold);
@@ -1091,7 +1123,10 @@ void PaintPreview(HWND h) {
         if (e.empty()) {
             EmptyState(L"Starting camera \x2026", L"");
         } else {
-            EmptyState(L"Camera not available", e + L"\nYou can pick another camera in Settings.");
+            if (e.find(L"camera") != std::wstring::npos)
+                EmptyState(L"Camera not available", e + L"\nYou can pick another camera in Settings.");
+            else
+                EmptyState(L"Could not start", e);
         }
     } else if (!st.face.found && !st.paused && (g.s.hideCamera || st.w == 0)) {
         if (g.s.tracker == 2) EmptyState(L"No IR points found", L"The camera needs to see all 3 points.");
@@ -1439,7 +1474,7 @@ void CreateMainControls() {
 
     ui::Combo(g.wnd, IdTracker, 112, 667, 200, 30);
     ui::Combo(g.wnd, IdFilterMode, 376, 667, 148, 30);
-    for (const wchar_t* t : kFilterNames) SendMessageW(Ctl(IdFilterMode), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+    for (const FilterInfo& t : kFilters) SendMessageW(Ctl(IdFilterMode), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.name));
     for (const TrackerInfo& t : kTrackers) SendMessageW(Ctl(IdTracker), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.name));
     ui::Combo(g.wnd, IdProfile, 112, 723, 260, 30);
     ui::Button(g.wnd, IdOpenSettings, L"Settings  \u203A", 384, 722, 140, 32);
@@ -1484,7 +1519,19 @@ void PaintSettings(HWND h) {
             break;
         }
         case kPageSmoothing: {
-            if (g.s.filterMode == 1) {
+            if (g.s.filterMode == 2) {
+                Para(mem, kL, 58, kR - kL, 20, L"Smoothing: right = calmer, more delay.  Deadzone: ignores tiny movements.");
+                Cap(mem, kL, 92, 400, L"Rotation  (yaw, pitch, roll)");
+                Cap(mem, kL, 304, 400, L"Movement  (X, Y, Z)");
+                for (int k = 0; k < kNumAcc; ++k) {
+                    const int y = AccY(k);
+                    Label(mem, kL, y, 300, kAcc[k].cap);
+                    RECT vr{S(kR - 200), S(y), S(kR), S(y + 20)};
+                    ui::Text(mem, AccText(k, g.s.accela.*kAcc[k].value), vr, ui::fBold, ui::C.text,
+                             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    Label(mem, kL, y + 50, 300, L"default " + AccText(k, Defaults().accela.*kAcc[k].value));
+                }
+            } else if (g.s.filterMode == 1) {
                 Para(mem, kL, 58, kR - kL, 20, L"Set everything yourself.");
                 for (int k = 0; k < kNumCust; ++k) {
                     Cap(mem, CustX(k), CustY(k), kCustW, kCust[k].cap);
@@ -1601,6 +1648,12 @@ void CreateSettingsControls() {
 
     // Glättung
     {
+        for (int i = 0; i < kNumAcc; ++i) {
+            HWND s = ui::Slider(w, IdAccFirst + i, kL, AccY(i) + 20, kR - kL, 30);
+            ui::SliderMax(s, kAcc[i].steps);
+            ui::SliderHideValue(s);
+            OnPage(kPageSmoothing, s);
+        }
         OnPage(kPageSmoothing, ui::Slider(w, IdSmoothRot, kL, 126, kR - kL, 30));
         OnPage(kPageSmoothing, ui::Slider(w, IdSmoothPos, kL, 222, kR - kL, 30));
         for (int i = 0; i < kNumCust; ++i)
@@ -1667,7 +1720,8 @@ void CreateSettingsControls() {
 void ShowModeCtls() {
     if (!g.set) return;
     const bool flt = g.page == kPageSmoothing, custom = g.s.filterMode == 1;
-    for (int id : {IdSmoothRot, IdSmoothPos}) ShowWindow(Ctl(id), flt && !custom ? SW_SHOW : SW_HIDE);
+    for (int id : {IdSmoothRot, IdSmoothPos}) ShowWindow(Ctl(id), flt && g.s.filterMode == 0 ? SW_SHOW : SW_HIDE);
+    for (int i = 0; i < kNumAcc; ++i) ShowWindow(Ctl(IdAccFirst + i), flt && g.s.filterMode == 2 ? SW_SHOW : SW_HIDE);
     for (int i = 0; i < kNumCust; ++i) ShowWindow(Ctl(IdCustFirst + i), flt && custom ? SW_SHOW : SW_HIDE);
     const bool cam = g.page == kPageCamera;
     ShowWindow(Ctl(IdModel), cam && UsesFace(g.s.tracker) ? SW_SHOW : SW_HIDE);
@@ -1686,6 +1740,14 @@ void OnCommand(int id, int code) {
     }
     if (id >= IdCustFirst && id < IdCustFirst + kNumCust && code == ui::kSliderChanged) {
         g.s.custom.*kCust[id - IdCustFirst].value = ui::SliderGet(Ctl(id));
+        SettingsChanged();
+        return;
+    }
+    if (id >= IdAccFirst && id < IdAccFirst + kNumAcc && code == ui::kSliderChanged) {
+        const int k = id - IdAccFirst;
+        g.s.accela.*kAcc[k].value = kAcc[k].lo + kAcc[k].step * ui::SliderGet(Ctl(id));
+        RECT vr{S(kR - 200), S(AccY(k)), S(kR), S(AccY(k) + 20)};
+        InvalidateRect(g.set, &vr, FALSE);
         SettingsChanged();
         return;
     }
@@ -1767,7 +1829,9 @@ void OnCommand(int id, int code) {
             break;
         case IdFilterMode:
             if (code == CBN_SELCHANGE) {
-                g.s.filterMode = SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0) == 1 ? 1 : 0;
+                const LRESULT i = SendMessageW(Ctl(id), CB_GETCURSEL, 0, 0);
+                if (i < 0 || i > 2) break;
+                g.s.filterMode = kFilters[i].id;
                 ShowModeCtls();
                 if (g.set) InvalidateRect(g.set, nullptr, FALSE);
                 SettingsChanged();

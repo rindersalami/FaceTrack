@@ -80,6 +80,7 @@ set(SETUP_FILES
   "app|FreeTrackClient.dll|${DLL32_DIR}/Release/FreeTrackClient.dll"
   "app|FaceTrackPS3Eye.exe|$<TARGET_FILE:ps3eye>"
   "app|FaceTrackPS3Eye_license.txt|${CMAKE_CURRENT_SOURCE_DIR}/ps3eye/COPYING.txt"
+  "app|THIRD_PARTY_NOTICES.txt|${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
   "app|onnxruntime.dll|${ORT_DIR}/lib/onnxruntime.dll"
 )
 file(GLOB SETUP_MODELS ${CMAKE_CURRENT_SOURCE_DIR}/models/*.onnx)
